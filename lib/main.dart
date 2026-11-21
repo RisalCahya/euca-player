@@ -14,6 +14,7 @@ import 'services/local_music_service.dart';
 import 'services/playlist_service.dart';
 import 'services/recently_played_service.dart';
 import 'services/settings_service.dart';
+import 'services/spotify_service.dart';
 import 'widgets/albums_view.dart';
 import 'widgets/music_library_view.dart';
 import 'widgets/playlist_name_dialog.dart';
@@ -53,6 +54,7 @@ class EucaHome extends StatefulWidget {
     this.recentlyPlayedService,
     this.settingsService,
     this.localMusicService,
+    this.spotifyService,
   });
 
   final PlaylistService? playlistService;
@@ -60,6 +62,7 @@ class EucaHome extends StatefulWidget {
   final RecentlyPlayedService? recentlyPlayedService;
   final SettingsService? settingsService;
   final LocalMusicService? localMusicService;
+  final SpotifyService? spotifyService;
 
   @override
   State<EucaHome> createState() => _EucaHomeState();
@@ -79,6 +82,7 @@ class _EucaHomeState extends State<EucaHome> {
       widget.recentlyPlayedService ?? RecentlyPlayedService();
   late final SettingsService _settingsService =
       widget.settingsService ?? SettingsService();
+  SpotifyService? _spotifyService;
   final List<Track> _tracks = [];
   AppSettings _settings = AppSettings.defaults;
   Set<String> _favoriteTrackPaths = {};
@@ -100,6 +104,11 @@ class _EucaHomeState extends State<EucaHome> {
   bool _isLoadingSettings = true;
   bool _isSavingFavorites = false;
   bool _isStartingPlayback = false;
+  bool _isLoadingSpotify = false;
+  bool _isConnectingSpotify = false;
+  bool _spotifySessionLoaded = false;
+  SpotifyAccount? _spotifyAccount;
+  String? _spotifyError;
   int _metadataErrorCount = 0;
   int _failedFolderCount = 0;
   late final Future<void> _playlistsReady;
@@ -115,6 +124,7 @@ class _EucaHomeState extends State<EucaHome> {
   static const _likedSongsMenu = 5;
   static const _recentlyPlayedMenu = 6;
   static const _albumsMenu = 7;
+  static const _spotifyMenu = 8;
 
   final menus = [
     (Icons.home_rounded, 'Home'),
@@ -125,6 +135,8 @@ class _EucaHomeState extends State<EucaHome> {
   ];
 
   AudioPlaybackService get _player => _audioPlayer ??= AudioPlaybackService();
+  SpotifyService get _spotify =>
+      _spotifyService ??= widget.spotifyService ?? SpotifyService();
 
   @override
   void initState() {
@@ -146,6 +158,7 @@ class _EucaHomeState extends State<EucaHome> {
     if (_audioPlayer != null) {
       unawaited(_audioPlayer!.dispose());
     }
+    _spotifyService?.dispose();
     super.dispose();
   }
 
@@ -894,6 +907,79 @@ class _EucaHomeState extends State<EucaHome> {
       _activePlaylistId = null;
       _libraryTargetPlaylistId = null;
     });
+    if (menu == _spotifyMenu) {
+      unawaited(_loadSpotifySession());
+    }
+  }
+
+  Future<void> _loadSpotifySession() async {
+    if (_spotifySessionLoaded || _isLoadingSpotify) {
+      return;
+    }
+    setState(() {
+      _isLoadingSpotify = true;
+      _spotifyError = null;
+    });
+    try {
+      final account = await _spotify.restoreSession();
+      if (mounted) {
+        setState(() {
+          _spotifyAccount = account;
+          _spotifySessionLoaded = true;
+        });
+      }
+    } on SpotifyServiceException catch (error) {
+      if (mounted) {
+        setState(() {
+          _spotifyError = error.message;
+          _spotifySessionLoaded = true;
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isLoadingSpotify = false);
+      }
+    }
+  }
+
+  Future<void> _connectSpotify() async {
+    setState(() {
+      _isConnectingSpotify = true;
+      _spotifyError = null;
+    });
+    try {
+      final account = await _spotify.connect();
+      if (mounted) {
+        setState(() {
+          _spotifyAccount = account;
+          _spotifySessionLoaded = true;
+        });
+      }
+    } on SpotifyServiceException catch (error) {
+      if (mounted) {
+        setState(() => _spotifyError = error.message);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isConnectingSpotify = false);
+      }
+    }
+  }
+
+  Future<void> _disconnectSpotify() async {
+    try {
+      await _spotify.disconnect();
+      if (mounted) {
+        setState(() {
+          _spotifyAccount = null;
+          _spotifyError = null;
+        });
+      }
+    } on SpotifyServiceException catch (error) {
+      if (mounted) {
+        setState(() => _spotifyError = error.message);
+      }
+    }
   }
 
   Widget glassPanel({
@@ -1059,6 +1145,12 @@ class _EucaHomeState extends State<EucaHome> {
                 ),
               );
             }),
+            _sideItem(
+              Icons.headphones_rounded,
+              'Spotify',
+              active: selectedMenu == _spotifyMenu,
+              onTap: () => _selectMenu(_spotifyMenu),
+            ),
             const SizedBox(height: 28),
             _label('YOUR COLLECTION'),
             const SizedBox(height: 15),
@@ -1257,7 +1349,131 @@ class _EucaHomeState extends State<EucaHome> {
     return paths.map((path) => tracksByPath[path]).whereType<Track>().toList();
   }
 
+  Widget _spotifyConnectionView() {
+    final configured = _spotify.isConfigured;
+    final account = _spotifyAccount;
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Spotify',
+            style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 15),
+          Expanded(
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 480),
+                child: glassPanel(
+                  child: Padding(
+                    padding: const EdgeInsets.all(28),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.headphones_rounded,
+                          size: 44,
+                          color: lime,
+                        ),
+                        const SizedBox(height: 14),
+                        Text(
+                          _isLoadingSpotify
+                              ? 'Checking Spotify connection...'
+                              : account == null
+                              ? 'Spotify is not connected'
+                              : 'Connected to Spotify',
+                          key: const ValueKey('spotify-connection-status'),
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          textAlign: TextAlign.center,
+                        ),
+                        if (account != null) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            account.displayName,
+                            key: const ValueKey('spotify-account-name'),
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 12,
+                            ),
+                          ),
+                          if (!account.isPremium) ...[
+                            const SizedBox(height: 10),
+                            const Text(
+                              'Spotify Premium is required for playback control.',
+                              key: ValueKey('spotify-premium-required'),
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: Color(0xFFFFD180),
+                                fontSize: 11,
+                              ),
+                            ),
+                          ],
+                        ],
+                        if (!configured) ...[
+                          const SizedBox(height: 14),
+                          const Text(
+                            'Configure the Spotify application Client ID with '
+                            '--dart-define=SPOTIFY_CLIENT_ID=your_client_id.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: Colors.white60,
+                              fontSize: 11,
+                            ),
+                          ),
+                        ],
+                        if (_spotifyError != null) ...[
+                          const SizedBox(height: 14),
+                          Text(
+                            _spotifyError!,
+                            key: const ValueKey('spotify-connection-error'),
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Color(0xFFFFB4AB),
+                              fontSize: 11,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 20),
+                        if (_isLoadingSpotify || _isConnectingSpotify)
+                          const CircularProgressIndicator(color: lime)
+                        else if (account == null)
+                          FilledButton.icon(
+                            onPressed: configured ? _connectSpotify : null,
+                            icon: const Icon(Icons.login_rounded, size: 18),
+                            label: const Text('Connect Spotify'),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: lime,
+                              foregroundColor: Colors.black,
+                            ),
+                          )
+                        else
+                          OutlinedButton.icon(
+                            onPressed: _disconnectSpotify,
+                            icon: const Icon(Icons.logout_rounded, size: 18),
+                            label: const Text('Disconnect Spotify'),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _mainContent() {
+    if (selectedMenu == _spotifyMenu) {
+      return _spotifyConnectionView();
+    }
+
     if (selectedMenu == _searchMenu) {
       return MusicLibraryView(
         key: const ValueKey('search-library'),

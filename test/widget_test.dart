@@ -18,6 +18,7 @@ import 'package:euca_player/services/local_music_service.dart';
 import 'package:euca_player/services/playlist_service.dart';
 import 'package:euca_player/services/recently_played_service.dart';
 import 'package:euca_player/services/settings_service.dart';
+import 'package:euca_player/services/spotify_service.dart';
 import 'package:euca_player/widgets/albums_view.dart';
 import 'package:euca_player/widgets/music_library_view.dart';
 import 'package:euca_player/widgets/playlist_name_dialog.dart';
@@ -111,6 +112,30 @@ class _MemoryLocalMusicService extends LocalMusicService {
         metadataErrorCount: 0,
         failedFolderCount: 0,
       );
+}
+
+class _MemorySpotifyService extends SpotifyService {
+  _MemorySpotifyService() : super(clientId: 'test-client-id');
+
+  SpotifyAccount? account;
+
+  @override
+  Future<SpotifyAccount?> restoreSession() async => account;
+
+  @override
+  Future<SpotifyAccount> connect() async {
+    account = const SpotifyAccount(
+      id: 'spotify-user',
+      displayName: 'Spotify User',
+      isPremium: true,
+    );
+    return account!;
+  }
+
+  @override
+  Future<void> disconnect() async {
+    account = null;
+  }
 }
 
 void main() {
@@ -808,5 +833,40 @@ void main() {
 
     expect(tester.takeException(), isNull);
     expect(submittedName, 'From keyboard');
+  });
+
+  testWidgets('Spotify connection can be established and disconnected', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1600, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final spotifyService = _MemorySpotifyService();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: EucaHome(
+          playlistService: _MemoryPlaylistService(),
+          favoriteService: _MemoryFavoriteService(),
+          recentlyPlayedService: _MemoryRecentlyPlayedService(),
+          settingsService: _MemorySettingsService(),
+          spotifyService: spotifyService,
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Spotify'));
+    await tester.pumpAndSettle();
+    expect(find.text('Spotify is not connected'), findsOneWidget);
+
+    await tester.tap(find.text('Connect Spotify'));
+    await tester.pumpAndSettle();
+    expect(find.text('Connected to Spotify'), findsOneWidget);
+    expect(find.text('Spotify User'), findsOneWidget);
+
+    await tester.tap(find.text('Disconnect Spotify'));
+    await tester.pumpAndSettle();
+    expect(find.text('Spotify is not connected'), findsOneWidget);
   });
 }
