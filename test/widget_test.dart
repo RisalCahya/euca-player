@@ -950,6 +950,10 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(spotifyService.transferRequests, 1);
+
+    await tester.tap(find.byKey(const ValueKey('spotify-disconnect')));
+    await tester.pumpAndSettle();
+    expect(find.text('Spotify is not connected'), findsOneWidget);
   });
 
   testWidgets('Spotify controller explains the Premium requirement', (

@@ -1066,6 +1066,12 @@ class _EucaHomeState extends State<EucaHome> {
                 ),
               );
             }),
+            _sideItem(
+              Icons.headphones_rounded,
+              'Spotify',
+              active: selectedMenu == _spotifyMenu,
+              onTap: () => _selectMenu(_spotifyMenu),
+            ),
             const SizedBox(height: 28),
             _label('YOUR COLLECTION'),
             const SizedBox(height: 15),
