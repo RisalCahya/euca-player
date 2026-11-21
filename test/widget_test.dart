@@ -18,11 +18,13 @@ import 'package:euca_player/services/local_music_service.dart';
 import 'package:euca_player/services/playlist_service.dart';
 import 'package:euca_player/services/recently_played_service.dart';
 import 'package:euca_player/services/settings_service.dart';
+import 'package:euca_player/services/spotify_service.dart';
 import 'package:euca_player/widgets/albums_view.dart';
 import 'package:euca_player/widgets/music_library_view.dart';
 import 'package:euca_player/widgets/playlist_name_dialog.dart';
 import 'package:euca_player/widgets/playlist_view.dart';
 import 'package:euca_player/widgets/settings_view.dart';
+import 'package:euca_player/widgets/spotify_controller_view.dart';
 
 class _MemoryPlaylistService extends PlaylistService {
   List<MusicPlaylist> savedPlaylists = const [];
@@ -111,6 +113,99 @@ class _MemoryLocalMusicService extends LocalMusicService {
         metadataErrorCount: 0,
         failedFolderCount: 0,
       );
+}
+
+class _MemorySpotifyService extends SpotifyService {
+  _MemorySpotifyService() : super(clientId: 'test-client-id');
+
+  SpotifyAccount? account;
+  int nextRequests = 0;
+  int transferRequests = 0;
+  int deviceVolume = 35;
+  final List<int> volumeRequests = [];
+  Completer<void>? volumeRequestCompleter;
+  SpotifyApiException? volumeError;
+
+  @override
+  Future<SpotifyAccount?> restoreSession() async => account;
+
+  @override
+  Future<List<SpotifyDevice>> getDevices() async => [
+    SpotifyDevice(
+      id: 'active-device',
+      name: 'Living Room',
+      type: 'Speaker',
+      isActive: true,
+      isRestricted: false,
+      volumePercent: deviceVolume,
+    ),
+    const SpotifyDevice(
+      id: 'other-device',
+      name: 'Desktop',
+      type: 'Computer',
+      isActive: false,
+      isRestricted: false,
+      volumePercent: 55,
+    ),
+  ];
+
+  @override
+  Future<SpotifyPlaybackState?> getPlaybackState() async =>
+      SpotifyPlaybackState(
+        isPlaying: true,
+        progressMs: 30000,
+        track: const SpotifyTrack(
+          name: 'Test Track',
+          artists: ['EUCA Artist'],
+          albumName: 'Test Album',
+          artworkUrl: null,
+          durationMs: 180000,
+        ),
+        device: const SpotifyDevice(
+          id: 'active-device',
+          name: 'Living Room',
+          type: 'Speaker',
+          isActive: true,
+          isRestricted: false,
+          volumePercent: 35,
+        ),
+        fetchedAt: DateTime.now(),
+      );
+
+  @override
+  Future<SpotifyAccount> connect() async {
+    account = const SpotifyAccount(
+      id: 'spotify-user',
+      displayName: 'Spotify User',
+      isPremium: true,
+    );
+    return account!;
+  }
+
+  @override
+  Future<void> disconnect() async {
+    account = null;
+  }
+
+  @override
+  Future<void> skipToNext({String? deviceId}) async {
+    nextRequests++;
+  }
+
+  @override
+  Future<void> transferPlayback(String deviceId, {bool play = false}) async {
+    transferRequests++;
+  }
+
+  @override
+  Future<void> setVolume(int volumePercent, {String? deviceId}) async {
+    volumeRequests.add(volumePercent);
+    await volumeRequestCompleter?.future;
+    if (volumeError case final error?) {
+      throw error;
+    }
+    deviceVolume = volumePercent;
+  }
 }
 
 void main() {
@@ -808,5 +903,157 @@ void main() {
 
     expect(tester.takeException(), isNull);
     expect(submittedName, 'From keyboard');
+  });
+
+  testWidgets('Spotify Connect opens the page and connects the account', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1600, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final spotifyService = _MemorySpotifyService();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: EucaHome(
+          playlistService: _MemoryPlaylistService(),
+          favoriteService: _MemoryFavoriteService(),
+          recentlyPlayedService: _MemoryRecentlyPlayedService(),
+          settingsService: _MemorySettingsService(),
+          spotifyService: spotifyService,
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Spotify Connect'));
+    await tester.pumpAndSettle();
+    expect(find.text('Spotify is not connected'), findsOneWidget);
+
+    await tester.tap(find.text('Connect Spotify'));
+    await tester.pumpAndSettle();
+    expect(find.text('Connected to Spotify'), findsOneWidget);
+    expect(find.text('Spotify User'), findsOneWidget);
+    expect(find.text('Test Track'), findsOneWidget);
+    expect(find.text('Living Room'), findsWidgets);
+
+    await tester.ensureVisible(find.byKey(const ValueKey('spotify-next')));
+    await tester.tap(find.byKey(const ValueKey('spotify-next')));
+    await tester.pumpAndSettle();
+    expect(spotifyService.nextRequests, 1);
+
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('spotify-transfer-other-device')),
+    );
+    await tester.tap(
+      find.byKey(const ValueKey('spotify-transfer-other-device')),
+    );
+    await tester.pumpAndSettle();
+    expect(spotifyService.transferRequests, 1);
+  });
+
+  testWidgets('Spotify controller explains the Premium requirement', (
+    WidgetTester tester,
+  ) async {
+    final spotifyService = _MemorySpotifyService()
+      ..account = const SpotifyAccount(
+        id: 'spotify-user',
+        displayName: 'Spotify User',
+        isPremium: false,
+      );
+    addTearDown(spotifyService.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SpotifyControllerView(service: spotifyService)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text(
+        'Spotify Premium is required to use Connect playback controls.',
+      ),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<IconButton>(find.byKey(const ValueKey('spotify-next')))
+          .onPressed,
+      isNull,
+    );
+  });
+
+  testWidgets('Spotify volume debounce sends only the latest value', (
+    WidgetTester tester,
+  ) async {
+    final spotifyService = _MemorySpotifyService()
+      ..account = const SpotifyAccount(
+        id: 'spotify-user',
+        displayName: 'Spotify User',
+        isPremium: true,
+      )
+      ..volumeRequestCompleter = Completer<void>();
+    addTearDown(spotifyService.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SpotifyControllerView(service: spotifyService)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final sliderFinder = find.byKey(const ValueKey('spotify-volume'));
+    var slider = tester.widget<Slider>(sliderFinder);
+    slider.onChanged!(65);
+    await tester.pump();
+    expect(find.text('65%'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(spotifyService.volumeRequests, [65]);
+
+    slider = tester.widget<Slider>(sliderFinder);
+    slider.onChanged!(82);
+    await tester.pump();
+    expect(find.text('82%'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(spotifyService.volumeRequests, [65]);
+
+    spotifyService.volumeRequestCompleter!.complete();
+    await tester.pumpAndSettle();
+    expect(spotifyService.volumeRequests, [65, 82]);
+    expect(spotifyService.deviceVolume, 82);
+  });
+
+  testWidgets('Spotify volume API errors are displayed', (
+    WidgetTester tester,
+  ) async {
+    final spotifyService = _MemorySpotifyService()
+      ..account = const SpotifyAccount(
+        id: 'spotify-user',
+        displayName: 'Spotify User',
+        isPremium: true,
+      )
+      ..volumeError = const SpotifyApiException(
+        'Could not set Spotify volume.',
+        statusCode: 500,
+      );
+    addTearDown(spotifyService.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SpotifyControllerView(service: spotifyService)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final slider = tester.widget<Slider>(
+      find.byKey(const ValueKey('spotify-volume')),
+    );
+    slider.onChanged!(70);
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+
+    expect(spotifyService.volumeRequests, [70]);
+    expect(find.text('Could not set Spotify volume.'), findsOneWidget);
   });
 }

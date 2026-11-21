@@ -14,11 +14,13 @@ import 'services/local_music_service.dart';
 import 'services/playlist_service.dart';
 import 'services/recently_played_service.dart';
 import 'services/settings_service.dart';
+import 'services/spotify_service.dart';
 import 'widgets/albums_view.dart';
 import 'widgets/music_library_view.dart';
 import 'widgets/playlist_name_dialog.dart';
 import 'widgets/playlist_view.dart';
 import 'widgets/settings_view.dart';
+import 'widgets/spotify_controller_view.dart';
 
 void main() {
   runApp(const EucaPlayerApp());
@@ -53,6 +55,7 @@ class EucaHome extends StatefulWidget {
     this.recentlyPlayedService,
     this.settingsService,
     this.localMusicService,
+    this.spotifyService,
   });
 
   final PlaylistService? playlistService;
@@ -60,6 +63,7 @@ class EucaHome extends StatefulWidget {
   final RecentlyPlayedService? recentlyPlayedService;
   final SettingsService? settingsService;
   final LocalMusicService? localMusicService;
+  final SpotifyService? spotifyService;
 
   @override
   State<EucaHome> createState() => _EucaHomeState();
@@ -79,6 +83,7 @@ class _EucaHomeState extends State<EucaHome> {
       widget.recentlyPlayedService ?? RecentlyPlayedService();
   late final SettingsService _settingsService =
       widget.settingsService ?? SettingsService();
+  SpotifyService? _spotifyService;
   final List<Track> _tracks = [];
   AppSettings _settings = AppSettings.defaults;
   Set<String> _favoriteTrackPaths = {};
@@ -115,6 +120,7 @@ class _EucaHomeState extends State<EucaHome> {
   static const _likedSongsMenu = 5;
   static const _recentlyPlayedMenu = 6;
   static const _albumsMenu = 7;
+  static const _spotifyMenu = 8;
 
   final menus = [
     (Icons.home_rounded, 'Home'),
@@ -146,6 +152,7 @@ class _EucaHomeState extends State<EucaHome> {
     if (_audioPlayer != null) {
       unawaited(_audioPlayer!.dispose());
     }
+    _spotifyService?.dispose();
     super.dispose();
   }
 
@@ -1258,6 +1265,12 @@ class _EucaHomeState extends State<EucaHome> {
   }
 
   Widget _mainContent() {
+    if (selectedMenu == _spotifyMenu) {
+      return SpotifyControllerView(
+        service: _spotifyService ??= widget.spotifyService ?? SpotifyService(),
+      );
+    }
+
     if (selectedMenu == _searchMenu) {
       return MusicLibraryView(
         key: const ValueKey('search-library'),
@@ -1847,7 +1860,11 @@ class _EucaHomeState extends State<EucaHome> {
               ),
             ),
             const SizedBox(height: 15),
-            _source(Icons.music_note, 'Spotify Connect'),
+            _source(
+              Icons.music_note,
+              'Spotify Connect',
+              onTap: () => _selectMenu(_spotifyMenu),
+            ),
             _source(Icons.play_circle_outline, 'YouTube'),
             _source(
               Icons.folder_outlined,
