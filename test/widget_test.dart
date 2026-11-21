@@ -1307,4 +1307,32 @@ void main() {
       isTrue,
     );
   });
+
+  testWidgets('main layout avoids overflow at narrow and normal window sizes', (
+    WidgetTester tester,
+  ) async {
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.view.devicePixelRatio = 1;
+
+    final home = EucaHome(
+      playlistService: _MemoryPlaylistService(),
+      favoriteService: _MemoryFavoriteService(),
+      recentlyPlayedService: _MemoryRecentlyPlayedService(),
+      settingsService: _MemorySettingsService(),
+      spotifyService: _MemorySpotifyService(),
+    );
+
+    for (final size in [
+      const Size(320, 480),
+      const Size(480, 640),
+      const Size(800, 600),
+      const Size(1280, 800),
+    ]) {
+      tester.view.physicalSize = size;
+      await tester.pumpWidget(MaterialApp(home: home));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull, reason: 'Overflow at $size');
+    }
+  });
 }
