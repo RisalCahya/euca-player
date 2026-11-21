@@ -1,0 +1,2276 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:ui';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/material.dart';
+import 'package:just_audio/just_audio.dart';
+
+import 'models/track.dart';
+import 'models/music_playlist.dart';
+import 'services/audio_playback_service.dart';
+import 'services/favorite_service.dart';
+import 'services/local_music_service.dart';
+import 'services/playlist_service.dart';
+import 'services/recently_played_service.dart';
+import 'services/settings_service.dart';
+import 'widgets/albums_view.dart';
+import 'widgets/music_library_view.dart';
+import 'widgets/playlist_name_dialog.dart';
+import 'widgets/playlist_view.dart';
+import 'widgets/settings_view.dart';
+
+void main() {
+  runApp(const EucaPlayerApp());
+}
+
+const Color lime = Color(0xFFB9F66A);
+const Color glass = Color(0xFF142A2B);
+
+class EucaPlayerApp extends StatelessWidget {
+  const EucaPlayerApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: 'EUCA Player',
+      theme: ThemeData(
+        brightness: Brightness.dark,
+        fontFamily: 'Segoe UI',
+        useMaterial3: true,
+      ),
+      home: const EucaHome(),
+    );
+  }
+}
+
+class EucaHome extends StatefulWidget {
+  const EucaHome({
+    super.key,
+    this.playlistService,
+    this.favoriteService,
+    this.recentlyPlayedService,
+    this.settingsService,
+    this.localMusicService,
+  });
+
+  final PlaylistService? playlistService;
+  final FavoriteService? favoriteService;
+  final RecentlyPlayedService? recentlyPlayedService;
+  final SettingsService? settingsService;
+  final LocalMusicService? localMusicService;
+
+  @override
+  State<EucaHome> createState() => _EucaHomeState();
+}
+
+class _EucaHomeState extends State<EucaHome> {
+  int selectedMenu = _homeMenu;
+  double volume = 0.7;
+  double _lastNonMutedVolume = 0.7;
+  late final LocalMusicService _localMusicService =
+      widget.localMusicService ?? LocalMusicService();
+  late final PlaylistService _playlistService =
+      widget.playlistService ?? PlaylistService();
+  late final FavoriteService _favoriteService =
+      widget.favoriteService ?? FavoriteService();
+  late final RecentlyPlayedService _recentlyPlayedService =
+      widget.recentlyPlayedService ?? RecentlyPlayedService();
+  late final SettingsService _settingsService =
+      widget.settingsService ?? SettingsService();
+  final List<Track> _tracks = [];
+  AppSettings _settings = AppSettings.defaults;
+  Set<String> _favoriteTrackPaths = {};
+  List<String> _recentTrackPaths = const [];
+  List<MusicPlaylist> _playlists = const [];
+  List<Track> _playbackQueue = const [];
+  AudioPlaybackService? _audioPlayer;
+  StreamSubscription<PlayerException>? _playbackErrorSubscription;
+  StreamSubscription<int?>? _currentIndexSubscription;
+  Track? _currentTrack;
+  Duration? _seekPosition;
+  String? _selectedFolder;
+  String? _activePlaylistId;
+  String? _libraryTargetPlaylistId;
+  bool _isScanning = false;
+  bool _isLoadingPlaylists = true;
+  bool _isLoadingFavorites = true;
+  bool _isLoadingRecentlyPlayed = true;
+  bool _isLoadingSettings = true;
+  bool _isSavingFavorites = false;
+  bool _isStartingPlayback = false;
+  int _metadataErrorCount = 0;
+  int _failedFolderCount = 0;
+  late final Future<void> _playlistsReady;
+  late final Future<void> _favoritesReady;
+  late final Future<void> _recentlyPlayedReady;
+  late final Future<void> _settingsReady;
+
+  static const _homeMenu = 0;
+  static const _searchMenu = 1;
+  static const _libraryMenu = 2;
+  static const _playlistsMenu = 3;
+  static const _settingsMenu = 4;
+  static const _likedSongsMenu = 5;
+  static const _recentlyPlayedMenu = 6;
+  static const _albumsMenu = 7;
+
+  final menus = [
+    (Icons.home_rounded, 'Home'),
+    (Icons.search_rounded, 'Search'),
+    (Icons.library_music_rounded, 'Your Library'),
+    (Icons.queue_music_rounded, 'Playlists'),
+    (Icons.settings_rounded, 'Settings'),
+  ];
+
+  AudioPlaybackService get _player => _audioPlayer ??= AudioPlaybackService();
+
+  @override
+  void initState() {
+    super.initState();
+    _playlistsReady = _loadPlaylists();
+    _favoritesReady = _loadFavorites();
+    _recentlyPlayedReady = _loadRecentlyPlayed();
+    _settingsReady = _loadSettings();
+    unawaited(_playlistsReady);
+    unawaited(_favoritesReady);
+    unawaited(_recentlyPlayedReady);
+    unawaited(_settingsReady);
+  }
+
+  @override
+  void dispose() {
+    unawaited(_playbackErrorSubscription?.cancel());
+    unawaited(_currentIndexSubscription?.cancel());
+    if (_audioPlayer != null) {
+      unawaited(_audioPlayer!.dispose());
+    }
+    super.dispose();
+  }
+
+  Future<void> _loadPlaylists() async {
+    try {
+      final playlists = await _playlistService.loadPlaylists();
+      if (mounted) {
+        setState(() => _playlists = playlists);
+      }
+    } on FileSystemException catch (error) {
+      _showMessage('Could not load playlists: ${error.message}');
+    } on FormatException catch (error) {
+      _showMessage('Could not read saved playlists: ${error.message}');
+    } finally {
+      if (mounted) {
+        setState(() => _isLoadingPlaylists = false);
+      }
+    }
+  }
+
+  Future<bool> _savePlaylists(List<MusicPlaylist> playlists) async {
+    try {
+      await _playlistService.savePlaylists(playlists);
+      if (mounted) {
+        setState(() => _playlists = List.unmodifiable(playlists));
+      }
+      return true;
+    } on FileSystemException catch (error) {
+      _showMessage('Could not save playlists: ${error.message}');
+    } on FormatException catch (error) {
+      _showMessage('Could not save playlists: ${error.message}');
+    }
+    return false;
+  }
+
+  Future<void> _loadSettings() async {
+    AppSettings settings;
+    try {
+      settings = await _settingsService.loadSettings();
+    } on FileSystemException catch (error) {
+      settings = AppSettings.defaults;
+      _showMessage('Could not load settings: ${error.message}');
+    } on FormatException catch (error) {
+      settings = AppSettings.defaults;
+      _showMessage('Could not read saved settings: ${error.message}');
+    }
+
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _settings = settings;
+      _selectedFolder = settings.musicFolderPath;
+      volume = settings.defaultVolume;
+      _lastNonMutedVolume = settings.defaultVolume > 0
+          ? settings.defaultVolume
+          : AppSettings.defaults.defaultVolume;
+      _isLoadingSettings = false;
+    });
+
+    final folder = settings.musicFolderPath;
+    if (folder != null && folder.isNotEmpty) {
+      await _scanMusicFolder(folder, persistSettings: false);
+    }
+  }
+
+  Future<bool> _saveSettings(AppSettings settings) async {
+    try {
+      await _settingsService.saveSettings(settings);
+      if (mounted) {
+        setState(() => _settings = settings);
+      }
+      return true;
+    } on FileSystemException catch (error) {
+      _showMessage('Could not save settings: ${error.message}');
+    } on FormatException catch (error) {
+      _showMessage('Could not save settings: ${error.message}');
+    }
+    return false;
+  }
+
+  Future<void> _chooseMusicFolder() async {
+    await _settingsReady;
+    if (!mounted) {
+      return;
+    }
+    if (_isScanning) {
+      return;
+    }
+
+    try {
+      final folder = await _localMusicService.chooseFolder(
+        initialDirectory: _selectedFolder,
+      );
+      if (folder == null || !mounted) {
+        return;
+      }
+
+      await _scanMusicFolder(folder);
+    } on PlatformException catch (error) {
+      _showMessage('Could not open the folder picker: ${error.message}');
+    }
+  }
+
+  Future<void> _rescanMusicLibrary() async {
+    await _settingsReady;
+    final folder = _selectedFolder;
+    if (folder == null || folder.isEmpty) {
+      _showMessage('Choose a music folder before rescanning the library.');
+      return;
+    }
+    await _scanMusicFolder(folder);
+  }
+
+  Future<void> _scanMusicFolder(
+    String folder, {
+    bool persistSettings = true,
+  }) async {
+    if (_isScanning || folder.isEmpty || !mounted) {
+      return;
+    }
+
+    final updatedSettings = _settings.copyWith(musicFolderPath: folder);
+    setState(() {
+      _isScanning = true;
+      _selectedFolder = folder;
+      if (persistSettings) {
+        _settings = updatedSettings;
+      }
+      _tracks.clear();
+      _metadataErrorCount = 0;
+      _failedFolderCount = 0;
+    });
+
+    if (persistSettings) {
+      await _saveSettings(updatedSettings);
+    }
+    if (!mounted) {
+      return;
+    }
+
+    try {
+      final result = await _localMusicService.scanFolder(folder);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _tracks.addAll(result.tracks);
+        _metadataErrorCount = result.metadataErrorCount;
+        _failedFolderCount = result.failedFolderCount;
+      });
+
+      final scanNotes = <String>[];
+      if (result.tracks.isEmpty) {
+        scanNotes.add('No supported audio files were found.');
+      }
+      if (result.metadataErrorCount > 0) {
+        scanNotes.add(
+          'Metadata could not be read for '
+          '${result.metadataErrorCount} file(s).',
+        );
+      }
+      if (result.failedFolderCount > 0) {
+        scanNotes.add(
+          '${result.failedFolderCount} subfolder(s) could not be scanned.',
+        );
+      }
+      if (scanNotes.isNotEmpty) {
+        _showMessage(
+          'Found ${result.tracks.length} track(s). ${scanNotes.join(' ')}',
+        );
+      }
+    } on MusicScanException catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _tracks.addAll(error.partialResult.tracks);
+        _metadataErrorCount = error.partialResult.metadataErrorCount;
+        _failedFolderCount = error.partialResult.failedFolderCount;
+      });
+      _showMessage(
+        'Library scan stopped: ${error.cause.message}. '
+        'Kept ${error.partialResult.tracks.length} track(s) found before '
+        'the error.',
+      );
+    } on FileSystemException catch (error) {
+      _showMessage('Could not scan the selected folder: ${error.message}');
+    } finally {
+      if (mounted) {
+        setState(() => _isScanning = false);
+      }
+    }
+  }
+
+  Future<void> _playTrack(Track track) => _playQueueTrack(_tracks, track);
+
+  Future<void> _playQueueTrack(List<Track> queue, Track track) async {
+    _listenForPlaybackErrors();
+    final index = queue.indexOf(track);
+    if (index < 0) {
+      _showMessage('The selected track is no longer in the music list.');
+      return;
+    }
+
+    _playbackQueue = List.unmodifiable(queue);
+    _listenForCurrentTrackChanges();
+    _isStartingPlayback = true;
+    try {
+      await _player.setVolume(volume);
+      await _player.playQueue(_playbackQueue, index);
+      if (mounted) {
+        setState(() => _currentTrack = track);
+      }
+      await _recordRecentlyPlayed(track);
+    } on PlayerException catch (error) {
+      _showMessage('Could not play "${track.title}": ${error.message}');
+    } on PlayerInterruptedException catch (error) {
+      _showMessage('Playback was interrupted: ${error.message}');
+    } finally {
+      _isStartingPlayback = false;
+    }
+  }
+
+  Future<void> _playPlaylist(MusicPlaylist playlist) async {
+    if (playlist.tracks.isEmpty) {
+      _showMessage('This playlist has no songs to play.');
+      return;
+    }
+    await _playQueueTrack(playlist.tracks, playlist.tracks.first);
+  }
+
+  Future<void> _playTrackInPlaylist(MusicPlaylist playlist, Track track) =>
+      _playQueueTrack(playlist.tracks, track);
+
+  Future<void> _togglePlayback() async {
+    if (_currentTrack == null) {
+      return;
+    }
+
+    await _runPlaybackAction(_player.togglePlayback);
+  }
+
+  void _listenForPlaybackErrors() {
+    _playbackErrorSubscription ??= _player.errorStream.listen((error) {
+      if (mounted) {
+        _showMessage('Playback failed: ${error.message}');
+      }
+    });
+  }
+
+  void _listenForCurrentTrackChanges() {
+    _currentIndexSubscription ??= _player.currentIndexStream.listen((index) {
+      final track = index != null && index < _playbackQueue.length
+          ? _playbackQueue[index]
+          : null;
+      if (mounted && track != _currentTrack) {
+        setState(() => _currentTrack = track);
+        if (!_isStartingPlayback && track != null && _player.isPlaying) {
+          unawaited(_recordRecentlyPlayed(track));
+        }
+      }
+    });
+  }
+
+  Future<void> _runPlaybackAction(Future<void> Function() action) async {
+    _listenForPlaybackErrors();
+    try {
+      await action();
+    } on PlayerException catch (error) {
+      _showMessage('Playback failed: ${error.message}');
+    } on PlayerInterruptedException catch (error) {
+      _showMessage('Playback was interrupted: ${error.message}');
+    }
+  }
+
+  Future<void> _seekTo(double seconds, Duration? duration) async {
+    if (_currentTrack == null ||
+        duration == null ||
+        duration <= Duration.zero) {
+      return;
+    }
+    final position = Duration(milliseconds: (seconds * 1000).round());
+    final boundedPosition = position > duration ? duration : position;
+    await _runPlaybackAction(() => _player.seek(boundedPosition));
+  }
+
+  Future<void> _setVolume(double value) async {
+    final previousVolume = volume;
+    final previousRestoreVolume = _lastNonMutedVolume;
+    setState(() {
+      volume = value;
+      if (value > 0) {
+        _lastNonMutedVolume = value;
+      }
+    });
+    try {
+      await _player.setVolume(value);
+    } on PlayerException catch (error) {
+      if (mounted) {
+        setState(() {
+          volume = previousVolume;
+          _lastNonMutedVolume = previousRestoreVolume;
+        });
+      }
+      _showMessage('Playback failed: ${error.message}');
+    } on PlayerInterruptedException catch (error) {
+      if (mounted) {
+        setState(() {
+          volume = previousVolume;
+          _lastNonMutedVolume = previousRestoreVolume;
+        });
+      }
+      _showMessage('Playback was interrupted: ${error.message}');
+    }
+  }
+
+  Future<void> _toggleMute() async {
+    if (volume > 0) {
+      await _setVolume(0);
+    } else {
+      await _setVolume(_lastNonMutedVolume);
+    }
+  }
+
+  Future<bool> _setDefaultVolume(double value) async {
+    final updatedSettings = _settings.copyWith(defaultVolume: value);
+    if (!await _saveSettings(updatedSettings) || !mounted) {
+      return false;
+    }
+
+    setState(() {
+      volume = value;
+      if (value > 0) {
+        _lastNonMutedVolume = value;
+      }
+    });
+    if (_audioPlayer != null) {
+      await _setVolume(value);
+    }
+    return true;
+  }
+
+  Future<void> _resetSettings() async {
+    try {
+      final defaults = await _settingsService.resetSettings();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _settings = defaults;
+        _selectedFolder = null;
+        _tracks.clear();
+        _metadataErrorCount = 0;
+        _failedFolderCount = 0;
+        volume = defaults.defaultVolume;
+        _lastNonMutedVolume = defaults.defaultVolume;
+      });
+      if (_audioPlayer != null) {
+        await _setVolume(defaults.defaultVolume);
+      }
+      _showMessage('Settings reset. Playlists and favorites were kept.');
+    } on FileSystemException catch (error) {
+      _showMessage('Could not reset settings: ${error.message}');
+    }
+  }
+
+  Future<void> _loadFavorites() async {
+    try {
+      final paths = await _favoriteService.loadFavoritePaths();
+      if (mounted) {
+        setState(() => _favoriteTrackPaths = paths);
+      }
+    } on FileSystemException catch (error) {
+      _showMessage('Could not load favorites: ${error.message}');
+    } on FormatException catch (error) {
+      _showMessage('Could not read saved favorites: ${error.message}');
+    } finally {
+      if (mounted) {
+        setState(() => _isLoadingFavorites = false);
+      }
+    }
+  }
+
+  Future<void> _loadRecentlyPlayed() async {
+    try {
+      final paths = await _recentlyPlayedService.loadTrackPaths();
+      if (mounted) {
+        setState(() => _recentTrackPaths = paths);
+      }
+    } on FileSystemException catch (error) {
+      _showMessage('Could not load recently played tracks: ${error.message}');
+    } on FormatException catch (error) {
+      _showMessage('Could not read recently played history: ${error.message}');
+    } finally {
+      if (mounted) {
+        setState(() => _isLoadingRecentlyPlayed = false);
+      }
+    }
+  }
+
+  Future<void> _recordRecentlyPlayed(Track track) async {
+    await _recentlyPlayedReady;
+    if (!mounted ||
+        (_recentTrackPaths.isNotEmpty &&
+            _recentTrackPaths.first == track.path)) {
+      return;
+    }
+    try {
+      final paths = await _recentlyPlayedService.recordPlayedPath(track.path);
+      if (mounted) {
+        setState(() => _recentTrackPaths = paths);
+      }
+    } on FileSystemException catch (error) {
+      _showMessage('Could not save recently played history: ${error.message}');
+    } on FormatException catch (error) {
+      _showMessage('Could not save recently played history: ${error.message}');
+    }
+  }
+
+  Future<void> _toggleFavorite() async {
+    await _favoritesReady;
+    if (!mounted) {
+      return;
+    }
+    final track = _currentTrack;
+    if (track == null || _isSavingFavorites) {
+      return;
+    }
+
+    final updatedPaths = Set<String>.of(_favoriteTrackPaths);
+    if (!updatedPaths.add(track.path)) {
+      updatedPaths.remove(track.path);
+    }
+    setState(() => _isSavingFavorites = true);
+    try {
+      await _favoriteService.saveFavoritePaths(updatedPaths);
+      if (mounted) {
+        setState(() => _favoriteTrackPaths = updatedPaths);
+      }
+    } on FileSystemException catch (error) {
+      _showMessage('Could not save favorites: ${error.message}');
+    } on FormatException catch (error) {
+      _showMessage('Could not save favorites: ${error.message}');
+    } finally {
+      if (mounted) {
+        setState(() => _isSavingFavorites = false);
+      }
+    }
+  }
+
+  ButtonStyle get _playerButtonStyle => IconButton.styleFrom(
+    padding: EdgeInsets.zero,
+    minimumSize: const Size.square(48),
+    overlayColor: lime.withValues(alpha: 0.16),
+  );
+
+  Future<String?> _askPlaylistName({
+    required String title,
+    String initialName = '',
+  }) async {
+    return showDialog<String>(
+      context: context,
+      builder: (dialogContext) =>
+          PlaylistNameDialog(title: title, initialName: initialName),
+    );
+  }
+
+  bool _playlistNameExists(String name, {String? exceptId}) {
+    return _playlists.any(
+      (playlist) =>
+          playlist.id != exceptId &&
+          playlist.name.toLowerCase() == name.toLowerCase(),
+    );
+  }
+
+  MusicPlaylist? _playlistWithId(String? id) {
+    if (id == null) {
+      return null;
+    }
+    for (final playlist in _playlists) {
+      if (playlist.id == id) {
+        return playlist;
+      }
+    }
+    return null;
+  }
+
+  Future<MusicPlaylist?> _createPlaylist({bool open = true}) async {
+    await _playlistsReady;
+    if (!mounted) {
+      return null;
+    }
+    final name = await _askPlaylistName(title: 'Create playlist');
+    if (name == null) {
+      return null;
+    }
+    if (_playlistNameExists(name)) {
+      _showMessage('A playlist with that name already exists.');
+      return null;
+    }
+
+    final playlist = MusicPlaylist(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      name: name,
+      tracks: const [],
+    );
+    if (!await _savePlaylists([..._playlists, playlist])) {
+      return null;
+    }
+    if (open && mounted) {
+      setState(() {
+        selectedMenu = _playlistsMenu;
+        _activePlaylistId = playlist.id;
+      });
+    }
+    return playlist;
+  }
+
+  Future<void> _renamePlaylist(MusicPlaylist playlist) async {
+    await _playlistsReady;
+    if (!mounted) {
+      return;
+    }
+    final currentPlaylist = _playlistWithId(playlist.id);
+    if (currentPlaylist == null) {
+      return;
+    }
+    final name = await _askPlaylistName(
+      title: 'Rename playlist',
+      initialName: currentPlaylist.name,
+    );
+    if (name == null || name == currentPlaylist.name) {
+      return;
+    }
+    if (_playlistNameExists(name, exceptId: currentPlaylist.id)) {
+      _showMessage('A playlist with that name already exists.');
+      return;
+    }
+
+    final updated = _playlists
+        .map(
+          (item) => item.id == currentPlaylist.id
+              ? MusicPlaylist(id: item.id, name: name, tracks: item.tracks)
+              : item,
+        )
+        .toList();
+    await _savePlaylists(updated);
+  }
+
+  Future<void> _deletePlaylist(MusicPlaylist playlist) async {
+    await _playlistsReady;
+    if (!mounted) {
+      return;
+    }
+    final currentPlaylist = _playlistWithId(playlist.id);
+    if (currentPlaylist == null) {
+      return;
+    }
+    final shouldDelete = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Delete playlist?'),
+        content: Text(
+          'Delete "${currentPlaylist.name}" and its saved song list?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (shouldDelete != true) {
+      return;
+    }
+
+    final updated = _playlists
+        .where((item) => item.id != currentPlaylist.id)
+        .toList();
+    if (await _savePlaylists(updated) &&
+        mounted &&
+        _activePlaylistId == currentPlaylist.id) {
+      setState(() => _activePlaylistId = null);
+    }
+  }
+
+  void _openPlaylist(MusicPlaylist playlist) {
+    setState(() {
+      selectedMenu = _playlistsMenu;
+      _activePlaylistId = playlist.id;
+      _libraryTargetPlaylistId = null;
+    });
+  }
+
+  Future<void> _addTrackToPlaylist(Track track) async {
+    await _playlistsReady;
+    if (!mounted) {
+      return;
+    }
+    final preferredPlaylist = _playlistWithId(_libraryTargetPlaylistId);
+    if (preferredPlaylist != null) {
+      await _addTrackToSpecificPlaylist(preferredPlaylist, track);
+      return;
+    }
+
+    const createNewPlaylist = '__create_new_playlist__';
+    final selectedId = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Add song to playlist'),
+        content: SizedBox(
+          width: 340,
+          height: 300,
+          child: _playlists.isEmpty
+              ? const Center(
+                  child: Text(
+                    'You do not have any playlists yet.',
+                    textAlign: TextAlign.center,
+                  ),
+                )
+              : ListView(
+                  children: [
+                    for (final playlist in _playlists)
+                      ListTile(
+                        leading: const Icon(Icons.queue_music),
+                        title: Text(playlist.name),
+                        onTap: () => Navigator.pop(dialogContext, playlist.id),
+                      ),
+                  ],
+                ),
+        ),
+        actions: [
+          TextButton.icon(
+            onPressed: () => Navigator.pop(dialogContext, createNewPlaylist),
+            icon: const Icon(Icons.add),
+            label: const Text('Create playlist'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+        ],
+      ),
+    );
+    if (selectedId == null) {
+      return;
+    }
+    if (selectedId == createNewPlaylist) {
+      final playlist = await _createPlaylist(open: false);
+      if (playlist != null) {
+        await _addTrackToSpecificPlaylist(playlist, track);
+      }
+      return;
+    }
+
+    final playlist = _playlistWithId(selectedId);
+    if (playlist != null) {
+      await _addTrackToSpecificPlaylist(playlist, track);
+    }
+  }
+
+  Future<void> _addTrackToSpecificPlaylist(
+    MusicPlaylist playlist,
+    Track track,
+  ) async {
+    await _playlistsReady;
+    if (!mounted) {
+      return;
+    }
+    final currentPlaylist = _playlistWithId(playlist.id);
+    if (currentPlaylist == null) {
+      return;
+    }
+    if (currentPlaylist.tracks.any((item) => item.path == track.path)) {
+      _showMessage('This song is already in "${currentPlaylist.name}".');
+      return;
+    }
+
+    final updated = _playlists
+        .map(
+          (item) => item.id == currentPlaylist.id
+              ? MusicPlaylist(
+                  id: item.id,
+                  name: item.name,
+                  tracks: [...currentPlaylist.tracks, track],
+                )
+              : item,
+        )
+        .toList();
+    await _savePlaylists(updated);
+  }
+
+  Future<void> _removeTrackFromPlaylist(
+    MusicPlaylist playlist,
+    Track track,
+  ) async {
+    await _playlistsReady;
+    if (!mounted) {
+      return;
+    }
+    final currentPlaylist = _playlistWithId(playlist.id);
+    if (currentPlaylist == null) {
+      return;
+    }
+    final updated = _playlists
+        .map(
+          (item) => item.id == currentPlaylist.id
+              ? MusicPlaylist(
+                  id: item.id,
+                  name: item.name,
+                  tracks: currentPlaylist.tracks
+                      .where((savedTrack) => savedTrack.path != track.path)
+                      .toList(),
+                )
+              : item,
+        )
+        .toList();
+    await _savePlaylists(updated);
+  }
+
+  void _showLibraryForPlaylist(MusicPlaylist playlist) {
+    setState(() {
+      selectedMenu = _libraryMenu;
+      _activePlaylistId = null;
+      _libraryTargetPlaylistId = playlist.id;
+    });
+  }
+
+  void _showMessage(String message) {
+    if (!mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  void _selectMenu(int menu) {
+    setState(() {
+      selectedMenu = menu;
+      _activePlaylistId = null;
+      _libraryTargetPlaylistId = null;
+    });
+  }
+
+  Widget glassPanel({
+    required Widget child,
+    double radius = 18,
+    Color color = const Color(0x331A3838),
+  }) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(radius),
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+        child: Container(
+          decoration: BoxDecoration(
+            color: color,
+            borderRadius: BorderRadius.circular(radius),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+          ),
+          child: child,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          return Stack(
+            children: [
+              _background(),
+              SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    children: [
+                      Expanded(
+                        child: Row(
+                          children: [
+                            SizedBox(width: 205, child: _sidebar()),
+                            const SizedBox(width: 12),
+                            Expanded(child: _mainContent()),
+                            const SizedBox(width: 12),
+                            if (constraints.maxWidth > 1050)
+                              SizedBox(width: 225, child: _rightPanel()),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      _bottomPlayer(),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _background() {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Image.asset('assets/images/aurora.png', fit: BoxFit.cover),
+        Container(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                Colors.black.withValues(alpha: 0.30),
+                const Color(0xAA06191B),
+                Colors.black.withValues(alpha: 0.65),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _sidebar() {
+    return glassPanel(
+      color: const Color(0x42102D2D),
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.graphic_eq_rounded, color: lime, size: 30),
+                const SizedBox(width: 10),
+                const Text(
+                  'EUCA',
+                  style: TextStyle(
+                    fontSize: 23,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 3,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'YOUR MUSIC SPACE',
+              style: TextStyle(
+                color: Colors.white54,
+                fontSize: 9,
+                letterSpacing: 2,
+              ),
+            ),
+            const SizedBox(height: 38),
+            _label('MENU'),
+            const SizedBox(height: 12),
+            ...List.generate(menus.length, (index) {
+              final active = selectedMenu == index;
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 7),
+                child: Semantics(
+                  key: ValueKey('navigation-${menus[index].$2}'),
+                  button: true,
+                  selected: active,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () => _selectMenu(index),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 12,
+                      ),
+                      decoration: BoxDecoration(
+                        color: active
+                            ? lime.withValues(alpha: 0.13)
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            menus[index].$1,
+                            size: 19,
+                            color: active ? lime : Colors.white60,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              menus[index].$2,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: active ? Colors.white : Colors.white70,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }),
+            const SizedBox(height: 28),
+            _label('YOUR COLLECTION'),
+            const SizedBox(height: 15),
+            _sideItem(
+              Icons.favorite_border,
+              'Liked Songs',
+              active: selectedMenu == _likedSongsMenu,
+              onTap: () => _selectMenu(_likedSongsMenu),
+            ),
+            _sideItem(
+              Icons.history,
+              'Recently Played',
+              active: selectedMenu == _recentlyPlayedMenu,
+              onTap: () => _selectMenu(_recentlyPlayedMenu),
+            ),
+            _sideItem(
+              Icons.album_outlined,
+              'Albums',
+              active: selectedMenu == _albumsMenu,
+              onTap: () => _selectMenu(_albumsMenu),
+            ),
+            const SizedBox(height: 25),
+            _label('PLAYLISTS'),
+            const SizedBox(height: 15),
+            _sideItem(
+              Icons.add,
+              'Create Playlist',
+              onTap: _isLoadingPlaylists ? null : () => _createPlaylist(),
+            ),
+            Expanded(
+              child: ListView(
+                padding: EdgeInsets.zero,
+                children: _playlists.isEmpty
+                    ? const [
+                        Padding(
+                          padding: EdgeInsets.only(bottom: 12),
+                          child: Text(
+                            'No playlists yet',
+                            style: TextStyle(
+                              color: Colors.white38,
+                              fontSize: 10,
+                            ),
+                          ),
+                        ),
+                      ]
+                    : [
+                        for (final playlist in _playlists)
+                          _playlistSidebarItem(playlist),
+                      ],
+              ),
+            ),
+            const Divider(color: Colors.white12),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                const Icon(Icons.circle, color: lime, size: 8),
+                const SizedBox(width: 8),
+                const Text(
+                  'EUCA Player',
+                  style: TextStyle(color: Colors.white54, fontSize: 10),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _label(String text) {
+    return Text(
+      text,
+      style: const TextStyle(
+        color: Colors.white38,
+        fontSize: 9,
+        letterSpacing: 1.8,
+        fontWeight: FontWeight.bold,
+      ),
+    );
+  }
+
+  Widget _sideItem(
+    IconData icon,
+    String title, {
+    VoidCallback? onTap,
+    bool active = false,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 15),
+      child: Semantics(
+        key: ValueKey('navigation-$title'),
+        button: true,
+        selected: active,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+            decoration: BoxDecoration(
+              color: active ? lime.withValues(alpha: 0.13) : Colors.transparent,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Row(
+              children: [
+                Icon(icon, size: 17, color: active ? lime : Colors.white60),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: active ? Colors.white : Colors.white70,
+                      fontSize: 11,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _playlistSidebarItem(MusicPlaylist playlist) {
+    final active = selectedMenu == 3 && _activePlaylistId == playlist.id;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 5),
+      child: Semantics(
+        key: ValueKey('navigation-playlist-${playlist.id}'),
+        button: true,
+        selected: active,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: () => _openPlaylist(playlist),
+          child: Container(
+            padding: const EdgeInsets.only(left: 8, right: 2),
+            decoration: BoxDecoration(
+              color: active ? lime.withValues(alpha: 0.13) : Colors.transparent,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.queue_music,
+                  size: 16,
+                  color: active ? lime : Colors.white60,
+                ),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Text(
+                    playlist.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: active ? Colors.white : Colors.white70,
+                      fontSize: 10,
+                    ),
+                  ),
+                ),
+                PopupMenuButton<String>(
+                  tooltip: 'Playlist options',
+                  onSelected: (action) {
+                    if (action == 'rename') {
+                      _renamePlaylist(playlist);
+                    } else {
+                      _deletePlaylist(playlist);
+                    }
+                  },
+                  itemBuilder: (context) => const [
+                    PopupMenuItem(value: 'rename', child: Text('Rename')),
+                    PopupMenuItem(value: 'delete', child: Text('Delete')),
+                  ],
+                  icon: const Icon(
+                    Icons.more_vert,
+                    size: 16,
+                    color: Colors.white54,
+                  ),
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 32,
+                    minHeight: 34,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  List<Track> _tracksForPaths(Iterable<String> paths) {
+    final tracksByPath = {for (final track in _tracks) track.path: track};
+    return paths.map((path) => tracksByPath[path]).whereType<Track>().toList();
+  }
+
+  Widget _mainContent() {
+    if (selectedMenu == _searchMenu) {
+      return MusicLibraryView(
+        key: const ValueKey('search-library'),
+        title: 'Search',
+        searchHint: 'Search your music library',
+        tracks: _tracks,
+        onTrackSelected: _playTrack,
+        onAddTrackToPlaylist: (track) => _addTrackToPlaylist(track),
+      );
+    }
+
+    if (selectedMenu == _libraryMenu) {
+      return MusicLibraryView(
+        tracks: _tracks,
+        onTrackSelected: _playTrack,
+        onAddTrackToPlaylist: (track) => _addTrackToPlaylist(track),
+      );
+    }
+
+    if (selectedMenu == _likedSongsMenu) {
+      final likedTracks = _tracks
+          .where((track) => _favoriteTrackPaths.contains(track.path))
+          .toList();
+      return MusicLibraryView(
+        key: const ValueKey('liked-songs-library'),
+        title: 'Liked Songs',
+        searchHint: 'Search liked songs',
+        emptyMessage: _isLoadingFavorites
+            ? 'Loading liked songs...'
+            : _tracks.isEmpty
+            ? 'Choose a music folder to see liked songs.'
+            : 'No liked songs yet.',
+        tracks: likedTracks,
+        onTrackSelected: (track) => _playQueueTrack(likedTracks, track),
+        onAddTrackToPlaylist: (track) => _addTrackToPlaylist(track),
+        preserveTrackOrder: true,
+        showSort: false,
+      );
+    }
+
+    if (selectedMenu == _recentlyPlayedMenu) {
+      return MusicLibraryView(
+        key: const ValueKey('recently-played-library'),
+        title: 'Recently Played',
+        searchHint: 'Search recently played',
+        emptyMessage: _isLoadingRecentlyPlayed
+            ? 'Loading recently played history...'
+            : 'No recently played tracks yet.',
+        tracks: _tracksForPaths(_recentTrackPaths),
+        onTrackSelected: (track) =>
+            _playQueueTrack(_tracksForPaths(_recentTrackPaths), track),
+        onAddTrackToPlaylist: (track) => _addTrackToPlaylist(track),
+        preserveTrackOrder: true,
+        showSort: false,
+      );
+    }
+
+    if (selectedMenu == _albumsMenu) {
+      return AlbumsView(
+        tracks: _tracks,
+        onTrackSelected: _playTrack,
+        onAddTrackToPlaylist: (track) => _addTrackToPlaylist(track),
+      );
+    }
+
+    if (selectedMenu == _playlistsMenu) {
+      return PlaylistView(
+        playlists: _playlists,
+        activePlaylistId: _activePlaylistId,
+        onCreatePlaylist: () => _createPlaylist(),
+        onOpenPlaylist: _openPlaylist,
+        onBack: () => setState(() => _activePlaylistId = null),
+        onRenamePlaylist: _renamePlaylist,
+        onDeletePlaylist: _deletePlaylist,
+        onPlayPlaylist: _playPlaylist,
+        onPlayTrack: _playTrackInPlaylist,
+        onAddSongs: _showLibraryForPlaylist,
+        onRemoveTrack: _removeTrackFromPlaylist,
+      );
+    }
+
+    if (selectedMenu == _settingsMenu) {
+      return SettingsView(
+        musicFolderPath: _selectedFolder,
+        defaultVolume: _settings.defaultVolume,
+        isLoading: _isLoadingSettings,
+        isScanning: _isScanning,
+        onChooseFolder: _chooseMusicFolder,
+        onRescanLibrary: _rescanMusicLibrary,
+        onDefaultVolumeChanged: _setDefaultVolume,
+        onResetSettings: _resetSettings,
+      );
+    }
+
+    return Column(
+      children: [
+        _header(),
+        const SizedBox(height: 12),
+        Expanded(
+          child: CustomScrollView(
+            slivers: [
+              SliverToBoxAdapter(child: _artistBanner()),
+              const SliverToBoxAdapter(child: SizedBox(height: 15)),
+              SliverToBoxAdapter(
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Text(
+                      'Local Music',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _isScanning ? null : _chooseMusicFolder,
+                      icon: const Icon(Icons.folder_open, size: 16),
+                      label: const Text('Choose folder'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: lime,
+                        side: BorderSide(color: lime.withValues(alpha: 0.45)),
+                        textStyle: const TextStyle(fontSize: 10),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 8,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (_selectedFolder != null) ...[
+                const SliverToBoxAdapter(child: SizedBox(height: 5)),
+                SliverToBoxAdapter(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      _selectedFolder!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white54,
+                        fontSize: 9,
+                      ),
+                    ),
+                  ),
+                ),
+                if (_metadataErrorCount > 0)
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        'Metadata could not be read for '
+                        '$_metadataErrorCount file(s).',
+                        style: const TextStyle(
+                          color: Colors.white54,
+                          fontSize: 9,
+                        ),
+                      ),
+                    ),
+                  ),
+                if (_failedFolderCount > 0)
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        'Could not scan $_failedFolderCount subfolder(s).',
+                        style: const TextStyle(
+                          color: Colors.white54,
+                          fontSize: 9,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+              const SliverToBoxAdapter(child: SizedBox(height: 10)),
+              _trackListSliver(),
+              const SliverToBoxAdapter(child: SizedBox(height: 20)),
+              SliverToBoxAdapter(
+                child: _sectionHeader('Recommended for you', 'Explore'),
+              ),
+              const SliverToBoxAdapter(child: SizedBox(height: 12)),
+              SliverToBoxAdapter(child: _recommendations()),
+              const SliverToBoxAdapter(child: SizedBox(height: 20)),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _header() {
+    return SizedBox(
+      height: 52,
+      child: Row(
+        children: [
+          _circleButton(Icons.chevron_left),
+          const SizedBox(width: 6),
+          _circleButton(Icons.chevron_right),
+          const SizedBox(width: 15),
+          Expanded(
+            child: glassPanel(
+              radius: 30,
+              child: const TextField(
+                style: TextStyle(fontSize: 12),
+                decoration: InputDecoration(
+                  hintText: 'Search songs, artists, albums...',
+                  hintStyle: TextStyle(color: Colors.white54, fontSize: 11),
+                  prefixIcon: Icon(Icons.search, size: 18),
+                  border: InputBorder.none,
+                  contentPadding: EdgeInsets.symmetric(vertical: 15),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          _circleButton(Icons.notifications_none),
+        ],
+      ),
+    );
+  }
+
+  Widget _circleButton(IconData icon) {
+    return glassPanel(
+      radius: 30,
+      child: SizedBox(
+        width: 39,
+        height: 39,
+        child: Icon(icon, color: Colors.white70, size: 19),
+      ),
+    );
+  }
+
+  Widget _artistBanner() {
+    return Container(
+      height: 245,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(17),
+        gradient: const LinearGradient(
+          colors: [Color(0xFF123C37), Color(0xFF17665A), Color(0xFF102B38)],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+      ),
+      child: Stack(
+        children: [
+          Positioned(
+            right: 25,
+            top: -35,
+            child: Icon(
+              Icons.nightlight_round,
+              size: 210,
+              color: Colors.white.withValues(alpha: 0.06),
+            ),
+          ),
+          Positioned(
+            right: 100,
+            bottom: -80,
+            child: Icon(
+              Icons.landscape,
+              size: 280,
+              color: Colors.black.withValues(alpha: 0.18),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(25),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                const Text(
+                  'FEATURED ARTIST',
+                  style: TextStyle(color: lime, fontSize: 9, letterSpacing: 2),
+                ),
+                const SizedBox(height: 10),
+                const Row(
+                  children: [
+                    Text(
+                      'The Weeknd',
+                      style: TextStyle(
+                        fontSize: 30,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    SizedBox(width: 8),
+                    Icon(Icons.verified, color: lime, size: 19),
+                  ],
+                ),
+                const SizedBox(height: 7),
+                const Text(
+                  'Explore music and discover your favorites',
+                  style: TextStyle(color: Colors.white70, fontSize: 11),
+                ),
+                const SizedBox(height: 17),
+                Row(
+                  children: [
+                    FilledButton.icon(
+                      onPressed: () {},
+                      icon: const Icon(Icons.play_arrow, size: 18),
+                      label: const Text('Explore'),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: lime,
+                        foregroundColor: Colors.black,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    OutlinedButton(
+                      onPressed: () {},
+                      child: const Text(
+                        'Follow',
+                        style: TextStyle(color: Colors.white),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sectionHeader(String title, String action) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Text(
+          title,
+          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+        ),
+        Text(
+          action,
+          style: const TextStyle(color: Colors.white54, fontSize: 10),
+        ),
+      ],
+    );
+  }
+
+  Widget _trackListSliver() {
+    if (_isScanning) {
+      return SliverToBoxAdapter(
+        child: glassPanel(
+          radius: 13,
+          child: const Padding(
+            padding: EdgeInsets.all(18),
+            child: Center(child: CircularProgressIndicator(color: lime)),
+          ),
+        ),
+      );
+    }
+
+    if (_tracks.isEmpty) {
+      return SliverToBoxAdapter(
+        child: glassPanel(
+          radius: 13,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 25),
+            child: Center(
+              child: Column(
+                children: [
+                  const Icon(
+                    Icons.library_music_outlined,
+                    color: Colors.white54,
+                    size: 30,
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    _selectedFolder == null
+                        ? 'Choose a folder to scan your music.'
+                        : 'No supported audio files found.',
+                    style: const TextStyle(color: Colors.white70, fontSize: 11),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return DecoratedSliver(
+      decoration: BoxDecoration(
+        color: const Color(0x331A3838),
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+      ),
+      sliver: SliverPadding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        sliver: SliverList.builder(
+          itemCount: _tracks.length,
+          itemBuilder: (context, index) {
+            final track = _tracks[index];
+            return Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(9),
+                onTap: () => _playTrack(track),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 8,
+                  ),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 24,
+                        child: Text(
+                          '${index + 1}'.padLeft(2, '0'),
+                          style: const TextStyle(
+                            color: Colors.white38,
+                            fontSize: 10,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Container(
+                        width: 36,
+                        height: 36,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF28594F),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: const Icon(
+                          Icons.music_note,
+                          color: lime,
+                          size: 18,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              track.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              '${track.artist} • ${track.album}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white54,
+                                fontSize: 9,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        _formatDuration(track.duration),
+                        style: const TextStyle(
+                          color: Colors.white54,
+                          fontSize: 10,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  String _formatDuration(Duration? duration) {
+    if (duration == null) {
+      return '--:--';
+    }
+
+    final totalSeconds = duration.inSeconds;
+    final seconds = duration.inSeconds.remainder(60).toString().padLeft(2, '0');
+    final minutes = ((totalSeconds ~/ 60) % 60).toString().padLeft(2, '0');
+    final hours = totalSeconds ~/ 3600;
+    return hours > 0
+        ? '$hours:$minutes:$seconds'
+        : '${(totalSeconds ~/ 60).toString().padLeft(2, '0')}:$seconds';
+  }
+
+  Widget _recommendations() {
+    return SizedBox(
+      height: 125,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        children: [
+          _recommendCard('After Hours', 'The Weeknd', 0xFF572E40),
+          _recommendCard('Starboy', 'The Weeknd', 0xFF35465D),
+          _recommendCard('Dawn FM', 'The Weeknd', 0xFF6B6744),
+        ],
+      ),
+    );
+  }
+
+  Widget _recommendCard(String title, String artist, int color) {
+    return Container(
+      width: 125,
+      margin: const EdgeInsets.only(right: 12),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Color(color).withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.album, size: 35, color: Colors.white70),
+          const Spacer(),
+          Text(title, style: const TextStyle(fontSize: 11)),
+          Text(
+            artist,
+            style: const TextStyle(color: Colors.white54, fontSize: 9),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _rightPanel() {
+    final recentTracks = _tracksForPaths(_recentTrackPaths);
+    return glassPanel(
+      color: const Color(0x3D102526),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const CircleAvatar(
+                  radius: 17,
+                  backgroundColor: Color(0xFF416D70),
+                  child: Icon(Icons.person, size: 20),
+                ),
+                const SizedBox(width: 9),
+                const Expanded(
+                  child: Text(
+                    'Music Lover',
+                    style: TextStyle(fontWeight: FontWeight.w600, fontSize: 11),
+                  ),
+                ),
+                const Icon(Icons.more_vert, size: 18),
+              ],
+            ),
+            const SizedBox(height: 32),
+            const Text(
+              'Recently Played',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+            ),
+            const SizedBox(height: 17),
+            if (recentTracks.isEmpty)
+              Text(
+                _isLoadingRecentlyPlayed
+                    ? 'Loading history...'
+                    : 'No recently played tracks yet.',
+                style: const TextStyle(color: Colors.white54, fontSize: 10),
+              )
+            else
+              for (final track in recentTracks.take(4))
+                _recentItem(track, recentTracks),
+            const SizedBox(height: 25),
+            glassPanel(
+              radius: 12,
+              color: const Color(0x3321A68A),
+              child: const SizedBox(
+                height: 145,
+                width: double.infinity,
+                child: Center(
+                  child: Icon(Icons.graphic_eq, size: 55, color: lime),
+                ),
+              ),
+            ),
+            const Spacer(),
+            const Text(
+              'MUSIC SOURCES',
+              style: TextStyle(
+                color: Colors.white38,
+                fontSize: 9,
+                letterSpacing: 1.5,
+              ),
+            ),
+            const SizedBox(height: 15),
+            _source(Icons.music_note, 'Spotify Connect'),
+            _source(Icons.play_circle_outline, 'YouTube'),
+            _source(
+              Icons.folder_outlined,
+              'Local Music',
+              onTap: _chooseMusicFolder,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _recentItem(Track track, List<Track> queue) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 15),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
+        onTap: () => _playQueueTrack(queue, track),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Row(
+            children: [
+              Container(
+                width: 35,
+                height: 35,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF34554E),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: track.artwork == null
+                    ? const Icon(Icons.music_note, color: lime, size: 17)
+                    : Image.memory(
+                        track.artwork!,
+                        fit: BoxFit.cover,
+                        cacheWidth: 70,
+                        cacheHeight: 70,
+                        errorBuilder: (context, error, stackTrace) =>
+                            const Icon(Icons.music_note, color: lime, size: 17),
+                      ),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      track.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 10),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      track.artist,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white54,
+                        fontSize: 9,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _source(IconData icon, String title, {VoidCallback? onTap}) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(6),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 3),
+          child: Row(
+            children: [
+              Icon(icon, color: Colors.white60, size: 17),
+              const SizedBox(width: 10),
+              Text(title, style: const TextStyle(fontSize: 10)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _bottomPlayer() {
+    return glassPanel(
+      radius: 15,
+      color: const Color(0xCC102526),
+      child: SizedBox(
+        height: 100,
+        child: Row(
+          children: [
+            const SizedBox(width: 15),
+            Container(
+              width: 46,
+              height: 46,
+              decoration: BoxDecoration(
+                color: const Color(0xFF34554E),
+                borderRadius: BorderRadius.circular(7),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: _currentArtwork(),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              flex: 2,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _currentTrack?.title ?? 'Nothing playing',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    _currentTrack?.artist ?? 'Choose your favorite music',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white54, fontSize: 9),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              tooltip: _currentTrack == null
+                  ? 'No track playing'
+                  : _favoriteTrackPaths.contains(_currentTrack!.path)
+                  ? 'Remove from favorites'
+                  : 'Add to favorites',
+              onPressed:
+                  _currentTrack == null ||
+                      _isSavingFavorites ||
+                      _isLoadingFavorites
+                  ? null
+                  : _toggleFavorite,
+              style: _playerButtonStyle,
+              icon: Icon(
+                _currentTrack != null &&
+                        _favoriteTrackPaths.contains(_currentTrack!.path)
+                    ? Icons.favorite
+                    : Icons.favorite_border,
+                color:
+                    _currentTrack != null &&
+                        _favoriteTrackPaths.contains(_currentTrack!.path)
+                    ? lime
+                    : Colors.white60,
+                size: 18,
+              ),
+            ),
+            Expanded(
+              flex: 4,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [_transportControls(), _progressSlider()],
+              ),
+            ),
+            const Spacer(),
+            IconButton(
+              tooltip: volume == 0 ? 'Unmute' : 'Mute',
+              onPressed: _toggleMute,
+              style: _playerButtonStyle,
+              icon: Icon(
+                volume == 0
+                    ? Icons.volume_off
+                    : volume < 0.5
+                    ? Icons.volume_down
+                    : Icons.volume_up,
+                size: 17,
+                color: volume == 0 ? lime : Colors.white70,
+              ),
+            ),
+            SizedBox(
+              width: 100,
+              child: SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  overlayColor: lime.withValues(alpha: 0.16),
+                  trackHeight: 3,
+                  thumbShape: const RoundSliderThumbShape(
+                    enabledThumbRadius: 6,
+                  ),
+                ),
+                child: Tooltip(
+                  message: 'Volume',
+                  child: Slider(
+                    value: volume,
+                    label: '${(volume * 100).round()}%',
+                    onChanged: _setVolume,
+                    activeColor: lime,
+                    inactiveColor: Colors.white24,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 15),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _currentArtwork() {
+    final artwork = _currentTrack?.artwork;
+    if (artwork == null) {
+      return const Icon(Icons.album, color: lime, size: 27);
+    }
+    return Image.memory(
+      artwork,
+      fit: BoxFit.cover,
+      errorBuilder: (context, error, stackTrace) =>
+          const Icon(Icons.album, color: lime, size: 27),
+    );
+  }
+
+  Widget _transportControls() {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        StreamBuilder<bool>(
+          stream: _audioPlayer?.shuffleModeEnabledStream,
+          initialData: _audioPlayer?.shuffleModeEnabled ?? false,
+          builder: (context, snapshot) {
+            final shuffleEnabled = snapshot.data ?? false;
+            return IconButton(
+              tooltip: shuffleEnabled ? 'Shuffle on' : 'Shuffle off',
+              onPressed: _currentTrack == null
+                  ? null
+                  : () => _runPlaybackAction(_player.toggleShuffle),
+              style: _playerButtonStyle,
+              icon: Icon(
+                Icons.shuffle,
+                color: shuffleEnabled ? lime : Colors.white70,
+                size: 17,
+              ),
+            );
+          },
+        ),
+        IconButton(
+          tooltip: 'Previous',
+          onPressed: _currentTrack == null
+              ? null
+              : () => _runPlaybackAction(_player.seekToPrevious),
+          style: _playerButtonStyle,
+          icon: const Icon(Icons.skip_previous, size: 23),
+        ),
+        StreamBuilder<bool>(
+          stream: _audioPlayer?.playingStream,
+          initialData: _audioPlayer?.isPlaying ?? false,
+          builder: (context, snapshot) {
+            final isPlaying = snapshot.data ?? false;
+            return Container(
+              decoration: const BoxDecoration(
+                color: lime,
+                shape: BoxShape.circle,
+              ),
+              child: IconButton(
+                onPressed: _currentTrack == null ? null : _togglePlayback,
+                tooltip: isPlaying ? 'Pause' : 'Play',
+                style: IconButton.styleFrom(
+                  padding: EdgeInsets.zero,
+                  minimumSize: const Size.square(48),
+                  overlayColor: Colors.black.withValues(alpha: 0.14),
+                ),
+                icon: Icon(
+                  isPlaying ? Icons.pause : Icons.play_arrow,
+                  color: Colors.black,
+                  size: 22,
+                ),
+              ),
+            );
+          },
+        ),
+        StreamBuilder<LoopMode>(
+          stream: _audioPlayer?.loopModeStream,
+          initialData: _audioPlayer?.loopMode ?? LoopMode.off,
+          builder: (context, _) {
+            return StreamBuilder<int?>(
+              stream: _audioPlayer?.currentIndexStream,
+              initialData: _audioPlayer?.currentIndex,
+              builder: (context, _) {
+                final canSkipNext =
+                    _currentTrack != null && (_audioPlayer?.hasNext ?? false);
+                return IconButton(
+                  tooltip: 'Next',
+                  onPressed: canSkipNext
+                      ? () => _runPlaybackAction(_player.seekToNext)
+                      : null,
+                  style: _playerButtonStyle,
+                  icon: const Icon(Icons.skip_next, size: 23),
+                );
+              },
+            );
+          },
+        ),
+        StreamBuilder<LoopMode>(
+          stream: _audioPlayer?.loopModeStream,
+          initialData: _audioPlayer?.loopMode ?? LoopMode.off,
+          builder: (context, snapshot) {
+            final loopMode = snapshot.data ?? LoopMode.off;
+            return IconButton(
+              tooltip: switch (loopMode) {
+                LoopMode.off => 'Repeat off',
+                LoopMode.all => 'Repeat all',
+                LoopMode.one => 'Repeat one',
+              },
+              onPressed: _currentTrack == null
+                  ? null
+                  : () => _runPlaybackAction(_player.cycleLoopMode),
+              style: _playerButtonStyle,
+              icon: Icon(
+                loopMode == LoopMode.one ? Icons.repeat_one : Icons.repeat,
+                color: loopMode == LoopMode.off ? Colors.white70 : lime,
+                size: 17,
+              ),
+            );
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _progressSlider() {
+    return StreamBuilder<Duration>(
+      stream: _audioPlayer?.positionStream,
+      initialData: Duration.zero,
+      builder: (context, positionSnapshot) {
+        return StreamBuilder<Duration?>(
+          stream: _audioPlayer?.durationStream,
+          initialData: _currentTrack?.duration,
+          builder: (context, durationSnapshot) {
+            final duration = durationSnapshot.data ?? _currentTrack?.duration;
+            final maxSeconds = duration == null || duration <= Duration.zero
+                ? 1.0
+                : duration.inMilliseconds / 1000;
+            final position = _seekPosition ?? positionSnapshot.data!;
+            final sliderMaxMilliseconds = (maxSeconds * 1000).round();
+            final sliderValue = position.inMilliseconds
+                .clamp(0, sliderMaxMilliseconds)
+                .toDouble();
+            final canSeek =
+                _currentTrack != null &&
+                duration != null &&
+                duration > Duration.zero;
+
+            return Row(
+              children: [
+                SizedBox(
+                  width: 38,
+                  child: Text(
+                    _formatDuration(position),
+                    textAlign: TextAlign.right,
+                    style: const TextStyle(color: Colors.white54, fontSize: 9),
+                  ),
+                ),
+                Expanded(
+                  child: SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      overlayColor: lime.withValues(alpha: 0.16),
+                      trackHeight: 3,
+                      thumbShape: const RoundSliderThumbShape(
+                        enabledThumbRadius: 6,
+                      ),
+                    ),
+                    child: Tooltip(
+                      message: 'Seek playback position',
+                      child: Slider(
+                        value: sliderValue / 1000,
+                        min: 0,
+                        max: maxSeconds,
+                        label:
+                            '${_formatDuration(position)} / '
+                            '${_formatDuration(duration)}',
+                        onChangeStart: canSeek
+                            ? (value) => setState(
+                                () => _seekPosition = Duration(
+                                  milliseconds: (value * 1000).round(),
+                                ),
+                              )
+                            : null,
+                        onChanged: canSeek
+                            ? (value) => setState(
+                                () => _seekPosition = Duration(
+                                  milliseconds: (value * 1000).round(),
+                                ),
+                              )
+                            : null,
+                        onChangeEnd: canSeek
+                            ? (value) async {
+                                await _seekTo(value, duration);
+                                if (mounted) {
+                                  setState(() => _seekPosition = null);
+                                }
+                              }
+                            : null,
+                        activeColor: lime,
+                        inactiveColor: Colors.white24,
+                      ),
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  width: 38,
+                  child: Text(
+                    _formatDuration(duration),
+                    style: const TextStyle(color: Colors.white54, fontSize: 9),
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+}
