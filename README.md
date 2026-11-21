@@ -35,7 +35,18 @@ Secret. OAuth uses Authorization Code with PKCE, opens the system browser, and
 stores tokens using Windows secure storage. Disconnecting removes the locally
 stored session.
 
-The Spotify page lists online Spotify Connect devices and provides remote
-playback, seek, and volume controls through the Spotify Web API. Spotify
-playback is separate from EUCA Player's local music playback. Playback status
-is refreshed periodically while the Spotify page is open.
+The Spotify page includes debounced catalog search for tracks, artists, and
+albums; the current playback queue; recently played tracks; and a responsive
+Now Playing view with Spotify Connect controls. Selecting a track sends its
+Spotify URI to the Spotify Web API; EUCA Player does not stream or download
+Spotify audio. Spotify playback is separate from EUCA Player's local music
+playback. Playback status is refreshed while Now Playing is selected.
+
+Search returns up to 10 tracks, artists, and albums per query, matching the
+Spotify Search API limit. Spotify exposes queue contents but no queue-index
+playback action; choosing a queued track starts its URI on the active Connect
+device and can replace the current queue.
+
+Recently Played requires the `user-read-recently-played` permission. If an
+existing Spotify session does not include that permission, disconnect and
+connect again to approve the updated access.

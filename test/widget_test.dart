@@ -120,19 +120,38 @@ class _MemorySpotifyService extends SpotifyService {
 
   SpotifyAccount? account;
   int nextRequests = 0;
+  int previousRequests = 0;
   int transferRequests = 0;
   int pauseRequests = 0;
   int deviceRequests = 0;
   int playbackRequests = 0;
   int activePlaybackRequests = 0;
   int maxActivePlaybackRequests = 0;
+  int activeSearchRequests = 0;
+  int maxActiveSearchRequests = 0;
+  int queueRequests = 0;
+  int recentlyPlayedRequests = 0;
+  int trackPlayRequests = 0;
   int deviceVolume = 35;
   bool playbackIsPlaying = true;
   String playbackDeviceId = 'active-device';
   String? lastPauseDeviceId;
+  String? lastPlayDeviceId;
+  final List<String> searchQueries = [];
+  final List<String> playedTrackUris = [];
   final List<int> volumeRequests = [];
   Completer<void>? volumeRequestCompleter;
   Completer<SpotifyPlaybackState?>? nextPlaybackCompleter;
+  Completer<SpotifySearchResults>? nextSearchCompleter;
+  Completer<SpotifyQueue>? nextQueueCompleter;
+  Completer<List<SpotifyRecentlyPlayedTrack>>? nextRecentlyPlayedCompleter;
+  SpotifySearchResults searchResults = const SpotifySearchResults.empty();
+  SpotifyQueue queue = const SpotifyQueue.empty();
+  List<SpotifyRecentlyPlayedTrack> recentlyPlayed = const [];
+  SpotifyApiException? searchError;
+  SpotifyApiException? queueError;
+  SpotifyApiException? recentlyPlayedError;
+  SpotifyApiException? playTrackError;
   SpotifyApiException? volumeError;
   SpotifyApiException? pauseError;
 
@@ -195,6 +214,7 @@ class _MemorySpotifyService extends SpotifyService {
       albumName: 'Test Album',
       artworkUrl: null,
       durationMs: 180000,
+      uri: 'spotify:track:now-playing',
     ),
     device: SpotifyDevice(
       id: deviceId,
@@ -233,8 +253,67 @@ class _MemorySpotifyService extends SpotifyService {
   }
 
   @override
+  Future<SpotifySearchResults> search(String query, {int limit = 10}) async {
+    searchQueries.add(query);
+    activeSearchRequests++;
+    if (activeSearchRequests > maxActiveSearchRequests) {
+      maxActiveSearchRequests = activeSearchRequests;
+    }
+    try {
+      if (searchError != null) {
+        throw searchError!;
+      }
+      final completer = nextSearchCompleter;
+      nextSearchCompleter = null;
+      return completer == null ? searchResults : await completer.future;
+    } finally {
+      activeSearchRequests--;
+    }
+  }
+
+  @override
+  Future<SpotifyQueue> getQueue() async {
+    queueRequests++;
+    if (queueError != null) {
+      throw queueError!;
+    }
+    final completer = nextQueueCompleter;
+    nextQueueCompleter = null;
+    return completer == null ? queue : await completer.future;
+  }
+
+  @override
+  Future<List<SpotifyRecentlyPlayedTrack>> getRecentlyPlayed({
+    int limit = 20,
+  }) async {
+    recentlyPlayedRequests++;
+    if (recentlyPlayedError != null) {
+      throw recentlyPlayedError!;
+    }
+    final completer = nextRecentlyPlayedCompleter;
+    nextRecentlyPlayedCompleter = null;
+    return completer == null ? recentlyPlayed : await completer.future;
+  }
+
+  @override
+  Future<void> playTrack(String trackUri, {String? deviceId}) async {
+    trackPlayRequests++;
+    playedTrackUris.add(trackUri);
+    lastPlayDeviceId = deviceId;
+    if (playTrackError != null) {
+      throw playTrackError!;
+    }
+    playbackIsPlaying = true;
+  }
+
+  @override
   Future<void> skipToNext({String? deviceId}) async {
     nextRequests++;
+  }
+
+  @override
+  Future<void> skipToPrevious({String? deviceId}) async {
+    previousRequests++;
   }
 
   @override
@@ -339,7 +418,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Settings'), findsOneWidget);
+    expect(find.text('Settings'), findsWidgets);
 
     await tester.tap(find.text('Choose folder'));
     await tester.pumpAndSettle();
@@ -997,6 +1076,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(spotifyService.nextRequests, 1);
 
+    await tester.ensureVisible(find.byKey(const ValueKey('spotify-previous')));
+    await tester.tap(find.byKey(const ValueKey('spotify-previous')));
+    await tester.pumpAndSettle();
+    expect(spotifyService.previousRequests, 1);
+
     await tester.ensureVisible(
       find.byKey(const ValueKey('spotify-transfer-other-device')),
     );
@@ -1241,6 +1325,542 @@ void main() {
 
     expect(find.textContaining('current track or device'), findsOneWidget);
     expect(find.textContaining('Restriction violated'), findsOneWidget);
+  });
+
+  testWidgets('Spotify search debounces, groups results, and plays by URI', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final spotifyService = _MemorySpotifyService()
+      ..account = const SpotifyAccount(
+        id: 'spotify-user',
+        displayName: 'Spotify User',
+        isPremium: true,
+      )
+      ..searchResults = const SpotifySearchResults(
+        tracks: [
+          SpotifyTrack(
+            id: 'track-id',
+            uri: 'spotify:track:track-id',
+            name: 'Search Track',
+            artists: ['Track Artist'],
+            albumName: 'Track Album',
+            artworkUrl: null,
+            durationMs: 180000,
+          ),
+        ],
+        artists: [
+          SpotifyArtist(
+            id: 'artist-id',
+            uri: 'spotify:artist:artist-id',
+            name: 'Search Artist',
+            imageUrl: null,
+          ),
+        ],
+        albums: [
+          SpotifyAlbum(
+            id: 'album-id',
+            uri: 'spotify:album:album-id',
+            name: 'Search Album',
+            artists: ['Album Artist'],
+            imageUrl: null,
+          ),
+        ],
+      );
+    addTearDown(spotifyService.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SpotifyControllerView(service: spotifyService)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('spotify-section-search')));
+    await tester.pumpAndSettle();
+
+    final searchField = find.byKey(const ValueKey('spotify-search-field'));
+    await tester.enterText(searchField, 'first query');
+    await tester.pump(const Duration(milliseconds: 399));
+    expect(spotifyService.searchQueries, isEmpty);
+    expect(
+      find.byKey(const ValueKey('spotify-search-loading')),
+      findsOneWidget,
+    );
+
+    await tester.enterText(searchField, 'final query');
+    await tester.pump(const Duration(milliseconds: 399));
+    expect(spotifyService.searchQueries, isEmpty);
+    await tester.pump(const Duration(milliseconds: 1));
+    await tester.pumpAndSettle();
+
+    expect(spotifyService.searchQueries, ['final query']);
+    expect(find.text('Search Track'), findsOneWidget);
+    expect(find.text('Search Artist'), findsOneWidget);
+    expect(find.text('Search Album'), findsOneWidget);
+
+    final trackTile = find.byKey(
+      const ValueKey('spotify-search-track-spotify:track:track-id'),
+    );
+    await tester.ensureVisible(trackTile);
+    await tester.tap(trackTile);
+    await tester.pumpAndSettle();
+    expect(spotifyService.playedTrackUris, ['spotify:track:track-id']);
+    expect(spotifyService.lastPlayDeviceId, 'active-device');
+  });
+
+  testWidgets('Spotify search serializes requests and drops stale results', (
+    WidgetTester tester,
+  ) async {
+    final spotifyService = _MemorySpotifyService()
+      ..account = const SpotifyAccount(
+        id: 'spotify-user',
+        displayName: 'Spotify User',
+        isPremium: true,
+      );
+    addTearDown(spotifyService.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SpotifyControllerView(service: spotifyService)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('spotify-section-search')));
+    await tester.pumpAndSettle();
+
+    final firstResponse = Completer<SpotifySearchResults>();
+    spotifyService.nextSearchCompleter = firstResponse;
+    final searchField = find.byKey(const ValueKey('spotify-search-field'));
+    await tester.enterText(searchField, 'first');
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(spotifyService.searchQueries, ['first']);
+
+    await tester.enterText(searchField, 'second');
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(spotifyService.searchQueries, ['first']);
+
+    firstResponse.complete(
+      const SpotifySearchResults(
+        tracks: [
+          SpotifyTrack(
+            name: 'Stale Result',
+            artists: [],
+            albumName: 'Old Album',
+            artworkUrl: null,
+            durationMs: 1000,
+          ),
+        ],
+        artists: [],
+        albums: [],
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(spotifyService.searchQueries, ['first', 'second']);
+    expect(spotifyService.maxActiveSearchRequests, 1);
+    expect(find.text('Stale Result'), findsNothing);
+  });
+
+  testWidgets('Spotify search shows empty and API error states', (
+    WidgetTester tester,
+  ) async {
+    final spotifyService = _MemorySpotifyService()
+      ..account = const SpotifyAccount(
+        id: 'spotify-user',
+        displayName: 'Spotify User',
+        isPremium: true,
+      );
+    addTearDown(spotifyService.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SpotifyControllerView(service: spotifyService)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('spotify-section-search')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('spotify-search-field')),
+      'missing',
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    expect(find.text('No Spotify results found.'), findsOneWidget);
+
+    spotifyService.searchError = const SpotifyApiException(
+      'Spotify API request failed (HTTP 429): slow down',
+      statusCode: 429,
+      retryAfterSeconds: 8,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('spotify-search-field')),
+      'rate limited',
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Try again in 8 seconds'), findsOneWidget);
+  });
+
+  testWidgets('Spotify queue and recent tracks play on the selected device', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final spotifyService = _MemorySpotifyService()
+      ..account = const SpotifyAccount(
+        id: 'spotify-user',
+        displayName: 'Spotify User',
+        isPremium: true,
+      )
+      ..queue = const SpotifyQueue(
+        currentlyPlaying: SpotifyTrack(
+          uri: 'spotify:track:current',
+          name: 'Current Queue Track',
+          artists: ['Current Artist'],
+          albumName: 'Current Album',
+          artworkUrl: null,
+          durationMs: 180000,
+        ),
+        tracks: [
+          SpotifyTrack(
+            uri: 'spotify:track:queued',
+            name: 'Queued Track',
+            artists: ['Queue Artist'],
+            albumName: 'Queue Album',
+            artworkUrl: null,
+            durationMs: 190000,
+          ),
+        ],
+      )
+      ..recentlyPlayed = [
+        SpotifyRecentlyPlayedTrack(
+          track: const SpotifyTrack(
+            uri: 'spotify:track:recent',
+            name: 'Recent Track',
+            artists: ['Recent Artist'],
+            albumName: 'Recent Album',
+            artworkUrl: null,
+            durationMs: 200000,
+          ),
+          playedAt: DateTime.utc(2026, 1, 2, 3, 4),
+        ),
+      ];
+    addTearDown(spotifyService.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SpotifyControllerView(service: spotifyService)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final queueCompleter = Completer<SpotifyQueue>();
+    spotifyService.nextQueueCompleter = queueCompleter;
+    await tester.tap(find.byKey(const ValueKey('spotify-section-queue')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('spotify-queue-loading')), findsOneWidget);
+    queueCompleter.complete(spotifyService.queue);
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('spotify-queue-current')), findsOneWidget);
+    expect(find.text('Current Queue Track'), findsOneWidget);
+    expect(find.text('Queued Track'), findsOneWidget);
+    final queuedTrack = find.byKey(
+      const ValueKey('spotify-queue-track-spotify:track:queued'),
+    );
+    await tester.ensureVisible(queuedTrack);
+    await tester.tap(queuedTrack);
+    await tester.pumpAndSettle();
+    expect(spotifyService.playedTrackUris, ['spotify:track:queued']);
+
+    final recentCompleter = Completer<List<SpotifyRecentlyPlayedTrack>>();
+    spotifyService.nextRecentlyPlayedCompleter = recentCompleter;
+    await tester.tap(
+      find.byKey(const ValueKey('spotify-section-recentlyPlayed')),
+    );
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('spotify-recent-loading')),
+      findsOneWidget,
+    );
+    recentCompleter.complete(spotifyService.recentlyPlayed);
+    await tester.pumpAndSettle();
+    expect(spotifyService.recentlyPlayedRequests, 1);
+    expect(find.text('Recent Track'), findsOneWidget);
+    expect(find.textContaining('1/2'), findsOneWidget);
+    final recentTrack = find.byKey(
+      const ValueKey('spotify-recent-track-spotify:track:recent'),
+    );
+    await tester.ensureVisible(recentTrack);
+    await tester.tap(recentTrack);
+    await tester.pumpAndSettle();
+    expect(spotifyService.playedTrackUris, [
+      'spotify:track:queued',
+      'spotify:track:recent',
+    ]);
+  });
+
+  testWidgets('Spotify queue and recent history show empty and error states', (
+    WidgetTester tester,
+  ) async {
+    final spotifyService = _MemorySpotifyService()
+      ..account = const SpotifyAccount(
+        id: 'spotify-user',
+        displayName: 'Spotify User',
+        isPremium: true,
+      );
+    addTearDown(spotifyService.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SpotifyControllerView(service: spotifyService)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('spotify-section-queue')));
+    await tester.pumpAndSettle();
+    expect(find.text('The Spotify queue is empty.'), findsOneWidget);
+
+    spotifyService.queueError = const SpotifyApiException(
+      'Spotify API request failed (HTTP 403): Insufficient client scope',
+      statusCode: 403,
+    );
+    await tester.tap(find.byKey(const ValueKey('spotify-queue-refresh')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('spotify-queue-error')), findsOneWidget);
+    expect(find.textContaining('Disconnect and reconnect'), findsOneWidget);
+
+    await tester.tap(
+      find.byKey(const ValueKey('spotify-section-recentlyPlayed')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('No recently played Spotify tracks.'), findsOneWidget);
+
+    spotifyService.recentlyPlayedError = const SpotifyApiException(
+      'Spotify API request failed (HTTP 429): slow down',
+      statusCode: 429,
+      retryAfterSeconds: 3,
+    );
+    await tester.tap(find.byKey(const ValueKey('spotify-recent-refresh')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('spotify-recent-error')), findsOneWidget);
+    expect(find.textContaining('Try again in 3 seconds'), findsOneWidget);
+  });
+
+  testWidgets(
+    'leaving Spotify Recently Played and switching modules keeps the tree stable',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1600, 1000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final spotifyService = _MemorySpotifyService()
+        ..account = const SpotifyAccount(
+          id: 'spotify-user',
+          displayName: 'Spotify User',
+          isPremium: true,
+        )
+        ..recentlyPlayed = List.generate(
+          20,
+          (index) => SpotifyRecentlyPlayedTrack(
+            track: SpotifyTrack(
+              uri: 'spotify:track:recent-$index',
+              name: 'Recent Track $index',
+              artists: const ['EUCA Artist'],
+              albumName: 'EUCA Album',
+              artworkUrl: 'https://example.test/recent-$index.jpg',
+              durationMs: 180000,
+            ),
+            playedAt: DateTime.utc(2026, 1, 2, 3, 4),
+          ),
+        );
+      addTearDown(spotifyService.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(platform: TargetPlatform.windows),
+          home: EucaHome(
+            playlistService: _MemoryPlaylistService(),
+            favoriteService: _MemoryFavoriteService(),
+            recentlyPlayedService: _MemoryRecentlyPlayedService(),
+            settingsService: _MemorySettingsService(),
+            spotifyService: spotifyService,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final pendingHistory = Completer<List<SpotifyRecentlyPlayedTrack>>();
+      spotifyService.nextRecentlyPlayedCompleter = pendingHistory;
+      await tester.tap(find.byKey(const ValueKey('navigation-Spotify')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('spotify-section-recentlyPlayed')),
+      );
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('spotify-recent-loading')),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('navigation-Settings')));
+      await tester.pumpAndSettle();
+      pendingHistory.complete(spotifyService.recentlyPlayed);
+      await tester.pumpAndSettle();
+      expect(find.text('Settings'), findsWidgets);
+
+      await tester.tap(find.byKey(const ValueKey('navigation-Spotify')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('spotify-section-queue')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('spotify-section-search')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('spotify-section-nowPlaying')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('spotify-section-recentlyPlayed')),
+      );
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(
+          const ValueKey('spotify-recent-track-spotify:track:recent-19'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      tester.view.physicalSize = const Size(1200, 800);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('navigation-Search')));
+      await tester.pumpAndSettle();
+      expect(find.text('Search'), findsWidgets);
+
+      await tester.tap(find.byKey(const ValueKey('navigation-Your Library')));
+      await tester.pumpAndSettle();
+      expect(find.text('Music Library'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('navigation-Spotify')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('spotify-section-recentlyPlayed')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Recently Played'), findsWidgets);
+    },
+  );
+
+  testWidgets('Spotify track selection explains unavailable devices', (
+    WidgetTester tester,
+  ) async {
+    final spotifyService = _MemorySpotifyService()
+      ..account = const SpotifyAccount(
+        id: 'spotify-user',
+        displayName: 'Spotify User',
+        isPremium: true,
+      )
+      ..searchResults = const SpotifySearchResults(
+        tracks: [
+          SpotifyTrack(
+            uri: 'spotify:track:unavailable',
+            name: 'Unavailable Track',
+            artists: ['Artist'],
+            albumName: 'Album',
+            artworkUrl: null,
+            durationMs: 180000,
+          ),
+        ],
+        artists: [],
+        albums: [],
+      )
+      ..playTrackError = const SpotifyApiException(
+        'Spotify API request failed (HTTP 404): No active device',
+        statusCode: 404,
+      );
+    addTearDown(spotifyService.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SpotifyControllerView(service: spotifyService)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('spotify-section-search')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('spotify-search-field')),
+      'unavailable',
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(
+        const ValueKey('spotify-search-track-spotify:track:unavailable'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      find.textContaining('No active Spotify playback device was found'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('Spotify now playing stays responsive and exposes controls', (
+    WidgetTester tester,
+  ) async {
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    for (final size in [
+      const Size(320, 480),
+      const Size(480, 640),
+      const Size(800, 600),
+    ]) {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      final spotifyService = _MemorySpotifyService()
+        ..account = const SpotifyAccount(
+          id: 'spotify-user',
+          displayName: 'Spotify User',
+          isPremium: true,
+        );
+      addTearDown(spotifyService.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SpotifyControllerView(
+              key: ValueKey('spotify-${size.width}x${size.height}'),
+              service: spotifyService,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('spotify-now-playing-artwork')),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .getSize(find.byKey(const ValueKey('spotify-now-playing-artwork')))
+            .width,
+        greaterThanOrEqualTo(152),
+      );
+      expect(find.byKey(const ValueKey('spotify-seek')), findsOneWidget);
+      expect(find.text('00:30'), findsOneWidget);
+      expect(find.text('03:00'), findsOneWidget);
+      expect(find.byKey(const ValueKey('spotify-previous')), findsOneWidget);
+      expect(find.byKey(const ValueKey('spotify-pause')), findsOneWidget);
+      expect(find.byKey(const ValueKey('spotify-next')), findsOneWidget);
+      expect(find.byKey(const ValueKey('spotify-volume')), findsOneWidget);
+    }
   });
 
   testWidgets('Spotify sidebar typography matches primary menu labels', (

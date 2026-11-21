@@ -22,6 +22,7 @@ const _spotifyScopes = [
   'user-read-private',
   'user-read-playback-state',
   'user-read-currently-playing',
+  'user-read-recently-played',
   'user-modify-playback-state',
 ];
 
@@ -87,6 +88,8 @@ class SpotifyTrack {
     required this.albumName,
     required this.artworkUrl,
     required this.durationMs,
+    this.id,
+    this.uri,
   });
 
   factory SpotifyTrack.fromJson(Map<String, dynamic> json) {
@@ -94,10 +97,14 @@ class SpotifyTrack {
     final artistsJson = json['artists'];
     final albumJson = json['album'];
     final showJson = json['show'];
+    final id = json['id'];
+    final uri = json['uri'];
     if (name is! String ||
         (artistsJson != null && artistsJson is! List) ||
         (albumJson != null && albumJson is! Map) ||
-        (showJson != null && showJson is! Map)) {
+        (showJson != null && showJson is! Map) ||
+        (id != null && id is! String) ||
+        (uri != null && uri is! String)) {
       throw const FormatException('Spotify returned an invalid track.');
     }
 
@@ -135,6 +142,8 @@ class SpotifyTrack {
       albumName: albumName ?? 'Unknown album',
       artworkUrl: artworkUrl,
       durationMs: durationMs as int? ?? 0,
+      id: id as String?,
+      uri: uri as String?,
     );
   }
 
@@ -143,6 +152,199 @@ class SpotifyTrack {
   final String albumName;
   final String? artworkUrl;
   final int durationMs;
+  final String? id;
+  final String? uri;
+}
+
+class SpotifyArtist {
+  const SpotifyArtist({
+    required this.name,
+    required this.imageUrl,
+    this.id,
+    this.uri,
+  });
+
+  factory SpotifyArtist.fromJson(Map<String, dynamic> json) {
+    final name = json['name'];
+    final id = json['id'];
+    final uri = json['uri'];
+    if (name is! String ||
+        (id != null && id is! String) ||
+        (uri != null && uri is! String)) {
+      throw const FormatException('Spotify returned an invalid artist.');
+    }
+    return SpotifyArtist(
+      name: name,
+      imageUrl: _firstImageUrl(json['images']),
+      id: id as String?,
+      uri: uri as String?,
+    );
+  }
+
+  final String name;
+  final String? imageUrl;
+  final String? id;
+  final String? uri;
+}
+
+class SpotifyAlbum {
+  const SpotifyAlbum({
+    required this.name,
+    required this.artists,
+    required this.imageUrl,
+    this.id,
+    this.uri,
+  });
+
+  factory SpotifyAlbum.fromJson(Map<String, dynamic> json) {
+    final name = json['name'];
+    final artistsJson = json['artists'];
+    final id = json['id'];
+    final uri = json['uri'];
+    if (name is! String ||
+        (artistsJson != null && artistsJson is! List) ||
+        (id != null && id is! String) ||
+        (uri != null && uri is! String)) {
+      throw const FormatException('Spotify returned an invalid album.');
+    }
+    final artists = (artistsJson is List ? artistsJson : const [])
+        .whereType<Map>()
+        .map(
+          (artist) =>
+              SpotifyArtist.fromJson(Map<String, dynamic>.from(artist)).name,
+        )
+        .toList(growable: false);
+    return SpotifyAlbum(
+      name: name,
+      artists: artists,
+      imageUrl: _firstImageUrl(json['images']),
+      id: id as String?,
+      uri: uri as String?,
+    );
+  }
+
+  final String name;
+  final List<String> artists;
+  final String? imageUrl;
+  final String? id;
+  final String? uri;
+}
+
+class SpotifySearchResults {
+  const SpotifySearchResults({
+    required this.tracks,
+    required this.artists,
+    required this.albums,
+  });
+
+  const SpotifySearchResults.empty()
+    : tracks = const [],
+      artists = const [],
+      albums = const [];
+
+  factory SpotifySearchResults.fromJson(Map<String, dynamic> json) {
+    List<Map<String, dynamic>> itemsFor(String key) {
+      final collection = json[key];
+      if (collection is! Map || collection['items'] is! List) {
+        throw FormatException('Spotify returned invalid $key search results.');
+      }
+      final items = collection['items'] as List;
+      if (items.any((item) => item is! Map)) {
+        throw FormatException('Spotify returned invalid $key search items.');
+      }
+      return items
+          .map((item) => Map<String, dynamic>.from(item as Map))
+          .toList(growable: false);
+    }
+
+    return SpotifySearchResults(
+      tracks: itemsFor('tracks')
+          .map(SpotifyTrack.fromJson)
+          .toList(growable: false),
+      artists: itemsFor('artists')
+          .map(SpotifyArtist.fromJson)
+          .toList(growable: false),
+      albums: itemsFor('albums')
+          .map(SpotifyAlbum.fromJson)
+          .toList(growable: false),
+    );
+  }
+
+  final List<SpotifyTrack> tracks;
+  final List<SpotifyArtist> artists;
+  final List<SpotifyAlbum> albums;
+}
+
+class SpotifyQueue {
+  const SpotifyQueue({required this.currentlyPlaying, required this.tracks});
+
+  const SpotifyQueue.empty() : currentlyPlaying = null, tracks = const [];
+
+  factory SpotifyQueue.fromJson(Map<String, dynamic> json) {
+    final currentlyPlayingJson = json['currently_playing'];
+    final queueJson = json['queue'];
+    if ((currentlyPlayingJson != null && currentlyPlayingJson is! Map) ||
+        queueJson is! List ||
+        queueJson.any((item) => item is! Map)) {
+      throw const FormatException(
+        'Spotify returned an invalid playback queue.',
+      );
+    }
+    return SpotifyQueue(
+      currentlyPlaying: currentlyPlayingJson is Map
+          ? SpotifyTrack.fromJson(
+              Map<String, dynamic>.from(currentlyPlayingJson),
+            )
+          : null,
+      tracks: queueJson
+          .map(
+            (item) =>
+                SpotifyTrack.fromJson(Map<String, dynamic>.from(item as Map)),
+          )
+          .toList(growable: false),
+    );
+  }
+
+  final SpotifyTrack? currentlyPlaying;
+  final List<SpotifyTrack> tracks;
+}
+
+class SpotifyRecentlyPlayedTrack {
+  const SpotifyRecentlyPlayedTrack({
+    required this.track,
+    required this.playedAt,
+  });
+
+  factory SpotifyRecentlyPlayedTrack.fromJson(Map<String, dynamic> json) {
+    final trackJson = json['track'];
+    final playedAtJson = json['played_at'];
+    if (trackJson is! Map ||
+        (playedAtJson != null && playedAtJson is! String)) {
+      throw const FormatException(
+        'Spotify returned an invalid recently played track.',
+      );
+    }
+    return SpotifyRecentlyPlayedTrack(
+      track: SpotifyTrack.fromJson(Map<String, dynamic>.from(trackJson)),
+      playedAt: playedAtJson is String ? DateTime.tryParse(playedAtJson) : null,
+    );
+  }
+
+  final SpotifyTrack track;
+  final DateTime? playedAt;
+}
+
+String? _firstImageUrl(dynamic imagesJson) {
+  if (imagesJson is! List) {
+    return null;
+  }
+  for (final image in imagesJson.whereType<Map>()) {
+    final url = image['url'];
+    if (url is String && url.isNotEmpty) {
+      return url;
+    }
+  }
+  return null;
 }
 
 class SpotifyPlaybackState {
@@ -496,6 +698,95 @@ class SpotifyService {
     }
   }
 
+  Future<SpotifySearchResults> search(String query, {int limit = 10}) async {
+    if (limit < 1 || limit > 10) {
+      throw RangeError.range(limit, 1, 10, 'limit');
+    }
+    final normalizedQuery = query.trim();
+    if (normalizedQuery.isEmpty) {
+      return const SpotifySearchResults.empty();
+    }
+    final response = await _sendAuthenticated(
+      'GET',
+      _apiUri(
+        'search',
+        query: {
+          'q': normalizedQuery,
+          'type': 'track,artist,album',
+          'limit': '$limit',
+        },
+      ),
+    );
+    final payload = _decodeJson(response, 'Could not search Spotify.');
+    try {
+      return SpotifySearchResults.fromJson(payload);
+    } on FormatException catch (error) {
+      throw SpotifyApiException(
+        'Could not read Spotify search results: ${error.message}',
+        statusCode: response.statusCode,
+      );
+    }
+  }
+
+  Future<SpotifyQueue> getQueue() async {
+    final response = await _sendAuthenticated(
+      'GET',
+      _apiUri('me/player/queue'),
+    );
+    if (response.statusCode == HttpStatus.noContent) {
+      return const SpotifyQueue.empty();
+    }
+    final payload = _decodeJson(response, 'Could not load the Spotify queue.');
+    try {
+      return SpotifyQueue.fromJson(payload);
+    } on FormatException catch (error) {
+      throw SpotifyApiException(
+        'Could not read the Spotify queue: ${error.message}',
+        statusCode: response.statusCode,
+      );
+    }
+  }
+
+  Future<List<SpotifyRecentlyPlayedTrack>> getRecentlyPlayed({
+    int limit = 20,
+  }) async {
+    if (limit < 1 || limit > 50) {
+      throw RangeError.range(limit, 1, 50, 'limit');
+    }
+    final response = await _sendAuthenticated(
+      'GET',
+      _apiUri('me/player/recently-played', query: {'limit': '$limit'}),
+    );
+    if (response.statusCode == HttpStatus.noContent) {
+      return const [];
+    }
+    final payload = _decodeJson(
+      response,
+      'Could not load recently played Spotify tracks.',
+    );
+    final itemsJson = payload['items'];
+    if (itemsJson is! List || itemsJson.any((item) => item is! Map)) {
+      throw SpotifyApiException(
+        'Spotify returned an invalid recently played track list.',
+        statusCode: response.statusCode,
+      );
+    }
+    try {
+      return itemsJson
+          .map(
+            (item) => SpotifyRecentlyPlayedTrack.fromJson(
+              Map<String, dynamic>.from(item as Map),
+            ),
+          )
+          .toList(growable: false);
+    } on FormatException catch (error) {
+      throw SpotifyApiException(
+        'Could not read recently played Spotify tracks: ${error.message}',
+        statusCode: response.statusCode,
+      );
+    }
+  }
+
   Future<void> transferPlayback(String deviceId, {bool play = false}) async {
     if (deviceId.isEmpty) {
       throw ArgumentError.value(deviceId, 'deviceId', 'Must not be empty.');
@@ -518,6 +809,26 @@ class SpotifyService {
       _playerActionUri('play', deviceId: deviceId),
     );
     _checkCommandResponse(response, 'Could not start Spotify playback.');
+  }
+
+  Future<void> playTrack(String trackUri, {String? deviceId}) async {
+    if (!trackUri.startsWith('spotify:track:') ||
+        trackUri.substring('spotify:track:'.length).isEmpty) {
+      throw ArgumentError.value(
+        trackUri,
+        'trackUri',
+        'Must be a Spotify track URI.',
+      );
+    }
+    final response = await _sendAuthenticated(
+      'PUT',
+      _playerActionUri('play', deviceId: deviceId),
+      headers: const {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'uris': [trackUri],
+      }),
+    );
+    _checkCommandResponse(response, 'Could not play the Spotify track.');
   }
 
   Future<void> pause({String? deviceId}) async {

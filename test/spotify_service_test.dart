@@ -61,6 +61,7 @@ void main() {
     expect(uri.queryParameters['code_challenge'], 'challenge');
     expect(uri.queryParameters['state'], 'csrf-state');
     expect(uri.queryParameters['scope']!.split(' '), SpotifyService.scopes);
+    expect(SpotifyService.scopes, contains('user-read-recently-played'));
   });
 
   test('does not start OAuth without a configured client ID', () async {
@@ -321,6 +322,273 @@ void main() {
       'play': true,
     });
     expect(bodies.skip(1).every((body) => body.isEmpty), isTrue);
+  });
+
+  test(
+    'searches, loads queue and history, and starts a track by Spotify URI',
+    () async {
+      final requests = <({String method, Uri uri, String body})>[];
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        final body = await utf8.decoder.bind(request).join();
+        requests.add((method: request.method, uri: request.uri, body: body));
+        request.response.headers.contentType = ContentType.json;
+        switch (request.uri.path) {
+          case '/v1/search':
+            request.response.write(
+              jsonEncode({
+                'tracks': {
+                  'items': [
+                    {
+                      'id': 'track-id',
+                      'uri': 'spotify:track:track-id',
+                      'name': 'Search Track',
+                      'artists': [
+                        {'name': 'Track Artist'},
+                      ],
+                      'album': {
+                        'name': 'Track Album',
+                        'images': [
+                          {'url': 'https://example.test/track.jpg'},
+                        ],
+                      },
+                      'duration_ms': 123000,
+                    },
+                  ],
+                },
+                'artists': {
+                  'items': [
+                    {
+                      'id': 'artist-id',
+                      'uri': 'spotify:artist:artist-id',
+                      'name': 'Search Artist',
+                      'images': [
+                        {'url': 'https://example.test/artist.jpg'},
+                      ],
+                    },
+                  ],
+                },
+                'albums': {
+                  'items': [
+                    {
+                      'id': 'album-id',
+                      'uri': 'spotify:album:album-id',
+                      'name': 'Search Album',
+                      'artists': [
+                        {'name': 'Album Artist'},
+                      ],
+                      'images': [
+                        {'url': 'https://example.test/album.jpg'},
+                      ],
+                    },
+                  ],
+                },
+              }),
+            );
+          case '/v1/me/player/queue':
+            request.response.write(
+              jsonEncode({
+                'currently_playing': {
+                  'uri': 'spotify:track:current-id',
+                  'name': 'Current Track',
+                  'artists': [
+                    {'name': 'Current Artist'},
+                  ],
+                  'album': {'name': 'Current Album'},
+                  'duration_ms': 180000,
+                },
+                'queue': [
+                  {
+                    'uri': 'spotify:track:queued-id',
+                    'name': 'Queued Track',
+                    'artists': [
+                      {'name': 'Queued Artist'},
+                    ],
+                    'album': {'name': 'Queue Album'},
+                    'duration_ms': 190000,
+                  },
+                ],
+              }),
+            );
+          case '/v1/me/player/recently-played':
+            request.response.write(
+              jsonEncode({
+                'items': [
+                  {
+                    'played_at': '2026-01-02T03:04:05.000Z',
+                    'track': {
+                      'uri': 'spotify:track:recent-id',
+                      'name': 'Recently Played',
+                      'artists': [
+                        {'name': 'Recent Artist'},
+                      ],
+                      'album': {'name': 'Recent Album'},
+                      'duration_ms': 200000,
+                    },
+                  },
+                ],
+              }),
+            );
+          case '/v1/me/player/play':
+            request.response.statusCode = HttpStatus.noContent;
+          default:
+            request.response.statusCode = HttpStatus.notFound;
+        }
+        await request.response.close();
+      });
+      final now = DateTime.utc(2026, 1, 1);
+      final store = _MemorySpotifyTokenStore()
+        ..values['spotify_oauth_tokens_v1'] = jsonEncode({
+          'access_token': 'api-access-token',
+          'refresh_token': 'api-refresh-token',
+          'expires_at': now
+              .add(const Duration(hours: 1))
+              .millisecondsSinceEpoch,
+        });
+      final service = SpotifyService(
+        tokenStore: store,
+        clientId: 'test-client-id',
+        clock: () => now,
+        apiBaseUri: Uri(
+          scheme: 'http',
+          host: '127.0.0.1',
+          port: server.port,
+          path: '/v1/',
+        ),
+      );
+      addTearDown(() {
+        service.dispose();
+        return server.close(force: true);
+      });
+
+      final search = await service.search('  search term  ');
+      final queue = await service.getQueue();
+      final recent = await service.getRecentlyPlayed();
+      await service.playTrack('spotify:track:track-id', deviceId: 'device-1');
+
+      expect(search.tracks.single.name, 'Search Track');
+      expect(search.tracks.single.uri, 'spotify:track:track-id');
+      expect(search.tracks.single.artists, ['Track Artist']);
+      expect(search.tracks.single.albumName, 'Track Album');
+      expect(search.artists.single.name, 'Search Artist');
+      expect(search.artists.single.imageUrl, 'https://example.test/artist.jpg');
+      expect(search.albums.single.name, 'Search Album');
+      expect(search.albums.single.artists, ['Album Artist']);
+      expect(search.albums.single.imageUrl, 'https://example.test/album.jpg');
+      expect(queue.currentlyPlaying?.name, 'Current Track');
+      expect(queue.tracks.single.name, 'Queued Track');
+      expect(recent.single.track.name, 'Recently Played');
+      expect(recent.single.playedAt, DateTime.utc(2026, 1, 2, 3, 4, 5));
+      expect(requests.map((request) => request.uri.path), [
+        '/v1/search',
+        '/v1/me/player/queue',
+        '/v1/me/player/recently-played',
+        '/v1/me/player/play',
+      ]);
+      expect(requests.first.uri.queryParameters, {
+        'q': 'search term',
+        'type': 'track,artist,album',
+        'limit': '10',
+      });
+      expect(requests.first.method, 'GET');
+      expect(requests[1].method, 'GET');
+      expect(requests[2].uri.queryParameters['limit'], '20');
+      expect(requests.last.method, 'PUT');
+      expect(requests.last.uri.queryParameters['device_id'], 'device-1');
+      expect(jsonDecode(requests.last.body), {
+        'uris': ['spotify:track:track-id'],
+      });
+      expect(
+        requests.every((request) => request.uri.path != '/v1/audio'),
+        isTrue,
+      );
+    },
+  );
+
+  test('returns empty queue and history for no-content responses', () async {
+    final requests = <String>[];
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((request) async {
+      requests.add(request.uri.path);
+      request.response.statusCode = HttpStatus.noContent;
+      await request.response.close();
+    });
+    final now = DateTime.utc(2026, 1, 1);
+    final store = _MemorySpotifyTokenStore()
+      ..values['spotify_oauth_tokens_v1'] = jsonEncode({
+        'access_token': 'api-access-token',
+        'refresh_token': 'api-refresh-token',
+        'expires_at': now.add(const Duration(hours: 1)).millisecondsSinceEpoch,
+      });
+    final service = SpotifyService(
+      tokenStore: store,
+      clientId: 'test-client-id',
+      clock: () => now,
+      apiBaseUri: Uri(
+        scheme: 'http',
+        host: '127.0.0.1',
+        port: server.port,
+        path: '/v1/',
+      ),
+    );
+    addTearDown(() {
+      service.dispose();
+      return server.close(force: true);
+    });
+
+    expect((await service.getQueue()).tracks, isEmpty);
+    expect(await service.getRecentlyPlayed(), isEmpty);
+    expect(await service.search('  '), const SpotifySearchResults.empty());
+    expect(requests, ['/v1/me/player/queue', '/v1/me/player/recently-played']);
+  });
+
+  test('surfaces permission errors from Spotify feature endpoints', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((request) async {
+      request.response.statusCode = HttpStatus.forbidden;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(
+        jsonEncode({
+          'error': {'status': 403, 'message': 'Insufficient client scope'},
+        }),
+      );
+      await request.response.close();
+    });
+    final now = DateTime.utc(2026, 1, 1);
+    final store = _MemorySpotifyTokenStore()
+      ..values['spotify_oauth_tokens_v1'] = jsonEncode({
+        'access_token': 'api-access-token',
+        'refresh_token': 'api-refresh-token',
+        'expires_at': now.add(const Duration(hours: 1)).millisecondsSinceEpoch,
+      });
+    final service = SpotifyService(
+      tokenStore: store,
+      clientId: 'test-client-id',
+      clock: () => now,
+      apiBaseUri: Uri(
+        scheme: 'http',
+        host: '127.0.0.1',
+        port: server.port,
+        path: '/v1/',
+      ),
+    );
+    addTearDown(() {
+      service.dispose();
+      return server.close(force: true);
+    });
+
+    await expectLater(
+      service.getRecentlyPlayed(),
+      throwsA(
+        isA<SpotifyApiException>()
+            .having((error) => error.statusCode, 'statusCode', 403)
+            .having(
+              (error) => error.message,
+              'message',
+              contains('Insufficient client scope'),
+            ),
+      ),
+    );
   });
 
   test('refreshes a 401 and surfaces 429 retry information safely', () async {
