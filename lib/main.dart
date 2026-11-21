@@ -1053,10 +1053,7 @@ class _EucaHomeState extends State<EucaHome> {
                               menus[index].$2,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: active ? Colors.white : Colors.white70,
-                              ),
+                              style: _menuTextStyle(active),
                             ),
                           ),
                         ],
@@ -1071,6 +1068,7 @@ class _EucaHomeState extends State<EucaHome> {
               'Spotify',
               active: selectedMenu == _spotifyMenu,
               onTap: () => _selectMenu(_spotifyMenu),
+              titleStyle: _menuTextStyle(selectedMenu == _spotifyMenu),
             ),
             const SizedBox(height: 28),
             _label('YOUR COLLECTION'),
@@ -1153,11 +1151,20 @@ class _EucaHomeState extends State<EucaHome> {
     );
   }
 
+  TextStyle _menuTextStyle(bool active) => TextStyle(
+    color: active ? Colors.white : Colors.white70,
+    fontSize: 12,
+    fontWeight: FontWeight.normal,
+    fontStyle: FontStyle.normal,
+    letterSpacing: 0,
+  );
+
   Widget _sideItem(
     IconData icon,
     String title, {
     VoidCallback? onTap,
     bool active = false,
+    TextStyle? titleStyle,
   }) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 15),
@@ -1183,10 +1190,12 @@ class _EucaHomeState extends State<EucaHome> {
                     title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: active ? Colors.white : Colors.white70,
-                      fontSize: 11,
-                    ),
+                    style:
+                        titleStyle ??
+                        TextStyle(
+                          color: active ? Colors.white : Colors.white70,
+                          fontSize: 11,
+                        ),
                   ),
                 ),
               ],

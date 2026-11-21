@@ -17,7 +17,8 @@ class SpotifyControllerView extends StatefulWidget {
   State<SpotifyControllerView> createState() => _SpotifyControllerViewState();
 }
 
-class _SpotifyControllerViewState extends State<SpotifyControllerView> {
+class _SpotifyControllerViewState extends State<SpotifyControllerView>
+    with WidgetsBindingObserver {
   static const _pollInterval = Duration(seconds: 15);
   static const _volumeDebounceDelay = Duration(milliseconds: 400);
 
@@ -35,9 +36,16 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView> {
   bool _isRefreshingDevices = false;
   bool _isRefreshingPlayback = false;
   bool _isRunningCommand = false;
+  bool _isAppResumed = true;
+  bool _devicesRefreshQueued = false;
+  bool _playbackRefreshQueued = false;
   int? _seekDraft;
   int? _volumeDraft;
   Duration? _nextPollDelay;
+  int _lifecycleGeneration = 0;
+  int _playbackStateGeneration = 0;
+  int _deviceListGeneration = 0;
+  String? _playbackDeviceId;
   Timer? _pollTimer;
   Timer? _progressTimer;
   Timer? _volumeDebounceTimer;
@@ -47,15 +55,48 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_restoreSession());
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _pollTimer?.cancel();
     _progressTimer?.cancel();
     _volumeDebounceTimer?.cancel();
     super.dispose();
+  }
+
+  bool get _isPageActive => mounted && _isAppResumed;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final isResumed = state == AppLifecycleState.resumed;
+    if (_isAppResumed == isResumed) {
+      return;
+    }
+
+    _isAppResumed = isResumed;
+    _lifecycleGeneration++;
+    if (!isResumed) {
+      _pollTimer?.cancel();
+      _pollTimer = null;
+      _progressTimer?.cancel();
+      _progressTimer = null;
+      return;
+    }
+
+    if (_account != null) {
+      unawaited(_refreshDashboardOnResume());
+    } else if (!_isLoadingSession) {
+      unawaited(_restoreSession());
+    }
+  }
+
+  Future<void> _refreshDashboardOnResume() async {
+    await _loadDashboard();
+    _schedulePoll();
   }
 
   Future<void> _restoreSession() async {
@@ -70,7 +111,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView> {
       }
       setState(() => _account = account);
       _clearError('connection');
-      if (account != null) {
+      if (account != null && _isPageActive) {
         await _loadDashboard();
         _schedulePoll();
       }
@@ -107,6 +148,15 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView> {
   }
 
   Future<void> _disconnect() async {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _playbackStateGeneration++;
+    _deviceListGeneration++;
+    _playbackRefreshQueued = false;
+    _devicesRefreshQueued = false;
+    _volumeDebounceTimer?.cancel();
+    _volumeDebounceTimer = null;
+    _pendingVolume = null;
     setState(() {
       _isDisconnecting = true;
       _connectionError = null;
@@ -114,12 +164,15 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView> {
     try {
       await widget.service.disconnect();
       _pollTimer?.cancel();
+      _pollTimer = null;
       _progressTimer?.cancel();
+      _progressTimer = null;
       if (mounted) {
         setState(() {
           _account = null;
           _devices = const [];
           _playback = null;
+          _playbackDeviceId = null;
           _selectedDeviceId = null;
           _seekDraft = null;
           _volumeDraft = null;
@@ -134,11 +187,15 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView> {
     } finally {
       if (mounted) {
         setState(() => _isDisconnecting = false);
+        _schedulePoll();
       }
     }
   }
 
   Future<void> _loadDashboard() async {
+    if (!_isPageActive || _isDisconnecting) {
+      return;
+    }
     final account = _account;
     if (account == null) {
       return;
@@ -154,21 +211,38 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView> {
   }
 
   Future<void> _refreshDevices() async {
+    if (!_isPageActive || _isDisconnecting || _account?.isPremium != true) {
+      return;
+    }
+    if (_isRefreshingDevices) {
+      _devicesRefreshQueued = true;
+      return;
+    }
+    _isRefreshingDevices = true;
+    final lifecycleGeneration = _lifecycleGeneration;
+    final deviceListGeneration = _deviceListGeneration;
     setState(() {
-      _isRefreshingDevices = true;
+      _devicesError = null;
     });
     try {
       final devices = await widget.service.getDevices();
-      if (!mounted) {
+      if (!_isPageActive ||
+          lifecycleGeneration != _lifecycleGeneration ||
+          deviceListGeneration != _deviceListGeneration) {
         return;
       }
       final activeDevice = devices
           .where((device) => device.isActive)
           .firstOrNull;
+      final playbackDevice = devices
+          .where((device) => device.id == _playbackDeviceId)
+          .firstOrNull;
+      final preferredDeviceId =
+          playbackDevice?.id ?? _playbackDeviceId ?? activeDevice?.id;
       setState(() {
         _devices = devices;
-        if (activeDevice?.id != null) {
-          _selectedDeviceId = activeDevice!.id;
+        if (preferredDeviceId != null) {
+          _selectedDeviceId = preferredDeviceId;
         } else if (!devices.any((device) => device.id == _selectedDeviceId)) {
           _selectedDeviceId = null;
         }
@@ -180,53 +254,100 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView> {
         _devicesError = null;
       });
     } on SpotifyServiceException catch (error) {
-      _showError(error, source: 'devices');
+      if (_isPageActive &&
+          lifecycleGeneration == _lifecycleGeneration &&
+          deviceListGeneration == _deviceListGeneration) {
+        _showError(error, source: 'devices');
+      }
     } finally {
+      _isRefreshingDevices = false;
       if (mounted) {
-        setState(() => _isRefreshingDevices = false);
+        setState(() {});
+      }
+      if (_devicesRefreshQueued && _isPageActive) {
+        _devicesRefreshQueued = false;
+        unawaited(_refreshDevices());
       }
     }
   }
 
   Future<void> _refreshPlayback() async {
-    if (mounted) {
-      setState(() => _isRefreshingPlayback = true);
+    if (!_isPageActive || _isDisconnecting || _account?.isPremium != true) {
+      return;
     }
+    if (_isRefreshingPlayback) {
+      _playbackRefreshQueued = true;
+      return;
+    }
+    _isRefreshingPlayback = true;
+    _playbackRefreshQueued = false;
+    final lifecycleGeneration = _lifecycleGeneration;
+    final playbackStateGeneration = _playbackStateGeneration;
+    setState(() {});
     try {
       final playback = await widget.service.getPlaybackState();
-      if (!mounted) {
+      if (!_isPageActive ||
+          lifecycleGeneration != _lifecycleGeneration ||
+          playbackStateGeneration != _playbackStateGeneration) {
         return;
       }
+      final playbackDeviceId = playback?.device?.id;
+      final deviceChanged =
+          playbackDeviceId != null &&
+          _playbackDeviceId != null &&
+          playbackDeviceId != _playbackDeviceId;
       setState(() {
         _playback = playback;
-        if (_selectedDeviceId == null && playback?.device?.id != null) {
-          _selectedDeviceId = playback!.device!.id;
+        _playbackDeviceId = playbackDeviceId;
+        if (playbackDeviceId != null) {
+          _selectedDeviceId = playbackDeviceId;
         }
         _seekDraft = null;
         _playbackError = null;
       });
       _updateProgressTicker();
       _nextPollDelay = _pollInterval;
+      if (deviceChanged) {
+        unawaited(_refreshDevices());
+      }
     } on SpotifyServiceException catch (error) {
-      _showError(error, source: 'playback');
-      _nextPollDelay = error is SpotifyApiException && error.statusCode == 429
-          ? Duration(seconds: math.max(error.retryAfterSeconds ?? 30, 1))
-          : _pollInterval;
+      if (_isPageActive &&
+          lifecycleGeneration == _lifecycleGeneration &&
+          playbackStateGeneration == _playbackStateGeneration) {
+        _showError(error, source: 'playback');
+        _nextPollDelay = error is SpotifyApiException && error.statusCode == 429
+            ? Duration(seconds: math.max(error.retryAfterSeconds ?? 30, 1))
+            : _pollInterval;
+      }
     } finally {
+      _isRefreshingPlayback = false;
       if (mounted) {
-        setState(() => _isRefreshingPlayback = false);
+        setState(() {});
+      }
+      if (_playbackRefreshQueued && _isPageActive) {
+        _playbackRefreshQueued = false;
+        unawaited(_refreshPlayback());
       }
     }
   }
 
   void _schedulePoll() {
     _pollTimer?.cancel();
-    if (!mounted || _account?.isPremium != true) {
+    if (!_isPageActive || _isDisconnecting || _account?.isPremium != true) {
       return;
     }
     _pollTimer = Timer(_nextPollDelay ?? _pollInterval, () async {
+      if (!_isPageActive) {
+        return;
+      }
+      if (_isRunningCommand) {
+        _schedulePoll();
+        return;
+      }
       await _refreshPlayback();
-      _schedulePoll();
+      if (_isPageActive) {
+        _schedulePoll();
+      }
     });
   }
 
@@ -253,9 +374,14 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView> {
           'No active Spotify playback device was found. Open Spotify on a '
           'device, then refresh the device list.';
     } else if (error is SpotifyApiException && error.statusCode == 403) {
-      message = _account?.isPremium == true
-          ? error.message
-          : 'Spotify Premium is required for playback control.';
+      if (_account?.isPremium != true) {
+        message = 'Spotify Premium is required for playback control.';
+      } else if (error.message.toLowerCase().contains('restriction violated')) {
+        message =
+            '${error.message} Spotify may restrict this action for the '
+            'current track or device. Refresh devices or try another '
+            'playback context.';
+      }
     } else if (error is SpotifyApiException && error.statusCode == 429) {
       final retryAfter = error.retryAfterSeconds;
       _nextPollDelay = Duration(seconds: math.max(retryAfter ?? 30, 1));
@@ -319,6 +445,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView> {
       _account?.isPremium == true &&
       _targetDevice?.id != null &&
       _targetDevice?.isRestricted != true &&
+      !_isDisconnecting &&
       !_isRunningCommand;
 
   int get _progressMs {
@@ -339,9 +466,11 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView> {
 
   Future<void> _transferTo(SpotifyDevice device) async {
     final id = device.id;
-    if (id == null || id.isEmpty || device.isRestricted) {
+    if (!_controlsEnabled || id == null || id.isEmpty || device.isRestricted) {
       return;
     }
+    _playbackStateGeneration++;
+    _deviceListGeneration++;
     setState(() {
       _isRunningCommand = true;
       _controlError = null;
@@ -354,7 +483,10 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView> {
       if (!mounted) {
         return;
       }
-      setState(() => _selectedDeviceId = id);
+      setState(() {
+        _selectedDeviceId = id;
+        _playbackDeviceId = id;
+      });
       _clearError('control');
       await _loadDashboard();
     } on SpotifyServiceException catch (error) {
@@ -374,6 +506,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView> {
     if (!_controlsEnabled) {
       return;
     }
+    _playbackStateGeneration++;
     setState(() {
       _isRunningCommand = true;
       _controlError = null;

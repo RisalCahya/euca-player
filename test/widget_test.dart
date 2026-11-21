@@ -121,56 +121,91 @@ class _MemorySpotifyService extends SpotifyService {
   SpotifyAccount? account;
   int nextRequests = 0;
   int transferRequests = 0;
+  int pauseRequests = 0;
+  int deviceRequests = 0;
+  int playbackRequests = 0;
+  int activePlaybackRequests = 0;
+  int maxActivePlaybackRequests = 0;
   int deviceVolume = 35;
+  bool playbackIsPlaying = true;
+  String playbackDeviceId = 'active-device';
+  String? lastPauseDeviceId;
   final List<int> volumeRequests = [];
   Completer<void>? volumeRequestCompleter;
+  Completer<SpotifyPlaybackState?>? nextPlaybackCompleter;
   SpotifyApiException? volumeError;
+  SpotifyApiException? pauseError;
 
   @override
   Future<SpotifyAccount?> restoreSession() async => account;
 
   @override
-  Future<List<SpotifyDevice>> getDevices() async => [
-    SpotifyDevice(
-      id: 'active-device',
-      name: 'Living Room',
-      type: 'Speaker',
-      isActive: true,
-      isRestricted: false,
-      volumePercent: deviceVolume,
-    ),
-    const SpotifyDevice(
-      id: 'other-device',
-      name: 'Desktop',
-      type: 'Computer',
-      isActive: false,
-      isRestricted: false,
-      volumePercent: 55,
-    ),
-  ];
+  Future<List<SpotifyDevice>> getDevices() async {
+    deviceRequests++;
+    return [
+      SpotifyDevice(
+        id: 'active-device',
+        name: 'Living Room',
+        type: 'Speaker',
+        isActive: playbackDeviceId == 'active-device',
+        isRestricted: false,
+        volumePercent: deviceVolume,
+      ),
+      SpotifyDevice(
+        id: 'other-device',
+        name: 'Desktop',
+        type: 'Computer',
+        isActive: playbackDeviceId == 'other-device',
+        isRestricted: false,
+        volumePercent: 55,
+      ),
+    ];
+  }
 
   @override
-  Future<SpotifyPlaybackState?> getPlaybackState() async =>
-      SpotifyPlaybackState(
-        isPlaying: true,
-        progressMs: 30000,
-        track: const SpotifyTrack(
-          name: 'Test Track',
-          artists: ['EUCA Artist'],
-          albumName: 'Test Album',
-          artworkUrl: null,
-          durationMs: 180000,
-        ),
-        device: const SpotifyDevice(
-          id: 'active-device',
-          name: 'Living Room',
-          type: 'Speaker',
-          isActive: true,
-          isRestricted: false,
-          volumePercent: 35,
-        ),
-        fetchedAt: DateTime.now(),
-      );
+  Future<SpotifyPlaybackState?> getPlaybackState() async {
+    playbackRequests++;
+    activePlaybackRequests++;
+    if (activePlaybackRequests > maxActivePlaybackRequests) {
+      maxActivePlaybackRequests = activePlaybackRequests;
+    }
+    try {
+      final completer = nextPlaybackCompleter;
+      nextPlaybackCompleter = null;
+      return completer == null
+          ? playbackSnapshot(
+              isPlaying: playbackIsPlaying,
+              deviceId: playbackDeviceId,
+            )
+          : await completer.future;
+    } finally {
+      activePlaybackRequests--;
+    }
+  }
+
+  SpotifyPlaybackState playbackSnapshot({
+    required bool isPlaying,
+    String deviceId = 'active-device',
+  }) => SpotifyPlaybackState(
+    isPlaying: isPlaying,
+    progressMs: 30000,
+    track: const SpotifyTrack(
+      name: 'Test Track',
+      artists: ['EUCA Artist'],
+      albumName: 'Test Album',
+      artworkUrl: null,
+      durationMs: 180000,
+    ),
+    device: SpotifyDevice(
+      id: deviceId,
+      name: deviceId == 'active-device' ? 'Living Room' : 'Desktop',
+      type: deviceId == 'active-device' ? 'Speaker' : 'Computer',
+      isActive: true,
+      isRestricted: false,
+      volumePercent: deviceId == 'active-device' ? 35 : 55,
+    ),
+    fetchedAt: DateTime.now(),
+  );
 
   @override
   Future<SpotifyAccount> connect() async {
@@ -185,6 +220,16 @@ class _MemorySpotifyService extends SpotifyService {
   @override
   Future<void> disconnect() async {
     account = null;
+  }
+
+  @override
+  Future<void> pause({String? deviceId}) async {
+    pauseRequests++;
+    lastPauseDeviceId = deviceId;
+    if (pauseError != null) {
+      throw pauseError!;
+    }
+    playbackIsPlaying = false;
   }
 
   @override
@@ -934,6 +979,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Connected to Spotify'), findsOneWidget);
     expect(find.text('Spotify User'), findsOneWidget);
+
+    final devicesBeforeReturn = spotifyService.deviceRequests;
+    final playbackBeforeReturn = spotifyService.playbackRequests;
+    await tester.tap(find.byKey(const ValueKey('navigation-Settings')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('navigation-Spotify')));
+    await tester.pumpAndSettle();
+    expect(spotifyService.deviceRequests, greaterThan(devicesBeforeReturn));
+    expect(spotifyService.playbackRequests, greaterThan(playbackBeforeReturn));
+
     expect(find.text('Test Track'), findsOneWidget);
     expect(find.text('Living Room'), findsWidgets);
 
@@ -1059,5 +1114,197 @@ void main() {
 
     expect(spotifyService.volumeRequests, [70]);
     expect(find.text('Could not set Spotify volume.'), findsOneWidget);
+  });
+
+  testWidgets('Spotify polling pauses while inactive and refreshes on resume', (
+    WidgetTester tester,
+  ) async {
+    final spotifyService = _MemorySpotifyService()
+      ..account = const SpotifyAccount(
+        id: 'spotify-user',
+        displayName: 'Spotify User',
+        isPremium: true,
+      );
+    addTearDown(spotifyService.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SpotifyControllerView(service: spotifyService)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(spotifyService.deviceRequests, 1);
+    expect(spotifyService.playbackRequests, 1);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 30));
+    expect(spotifyService.playbackRequests, 1);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(spotifyService.deviceRequests, 2);
+    expect(spotifyService.playbackRequests, 2);
+  });
+
+  testWidgets(
+    'Spotify drops stale playback responses and serializes refreshes',
+    (WidgetTester tester) async {
+      final spotifyService = _MemorySpotifyService()
+        ..account = const SpotifyAccount(
+          id: 'spotify-user',
+          displayName: 'Spotify User',
+          isPremium: true,
+        );
+      addTearDown(spotifyService.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: SpotifyControllerView(service: spotifyService)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final stalePlayback = Completer<SpotifyPlaybackState?>();
+      spotifyService.nextPlaybackCompleter = stalePlayback;
+      await tester.pump(const Duration(seconds: 15));
+      expect(spotifyService.playbackRequests, 2);
+
+      await tester.ensureVisible(find.byKey(const ValueKey('spotify-pause')));
+      await tester.tap(find.byKey(const ValueKey('spotify-pause')));
+      await tester.pump();
+      expect(spotifyService.pauseRequests, 1);
+      expect(spotifyService.playbackRequests, 2);
+
+      stalePlayback.complete(spotifyService.playbackSnapshot(isPlaying: true));
+      await tester.pumpAndSettle();
+
+      expect(spotifyService.playbackRequests, 3);
+      expect(spotifyService.maxActivePlaybackRequests, 1);
+      expect(find.text('Paused'), findsOneWidget);
+    },
+  );
+
+  testWidgets('Spotify follows the playback device when it changes', (
+    WidgetTester tester,
+  ) async {
+    final spotifyService = _MemorySpotifyService()
+      ..account = const SpotifyAccount(
+        id: 'spotify-user',
+        displayName: 'Spotify User',
+        isPremium: true,
+      );
+    addTearDown(spotifyService.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SpotifyControllerView(service: spotifyService)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    spotifyService.playbackDeviceId = 'other-device';
+    await tester.pump(const Duration(seconds: 15));
+    await tester.pumpAndSettle();
+
+    expect(spotifyService.deviceRequests, 2);
+    await tester.ensureVisible(find.byKey(const ValueKey('spotify-pause')));
+    await tester.tap(find.byKey(const ValueKey('spotify-pause')));
+    await tester.pumpAndSettle();
+    expect(spotifyService.lastPauseDeviceId, 'other-device');
+  });
+
+  testWidgets('Spotify explains playback restriction errors', (
+    WidgetTester tester,
+  ) async {
+    final spotifyService = _MemorySpotifyService()
+      ..account = const SpotifyAccount(
+        id: 'spotify-user',
+        displayName: 'Spotify User',
+        isPremium: true,
+      )
+      ..pauseError = const SpotifyApiException(
+        'Restriction violated',
+        statusCode: 403,
+      );
+    addTearDown(spotifyService.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SpotifyControllerView(service: spotifyService)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.byKey(const ValueKey('spotify-pause')));
+    await tester.tap(find.byKey(const ValueKey('spotify-pause')));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('current track or device'), findsOneWidget);
+    expect(find.textContaining('Restriction violated'), findsOneWidget);
+  });
+
+  testWidgets('Spotify sidebar typography matches primary menu labels', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1600, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final spotifyService = _MemorySpotifyService();
+    addTearDown(spotifyService.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: EucaHome(
+          playlistService: _MemoryPlaylistService(),
+          favoriteService: _MemoryFavoriteService(),
+          recentlyPlayedService: _MemoryRecentlyPlayedService(),
+          settingsService: _MemorySettingsService(),
+          spotifyService: spotifyService,
+        ),
+      ),
+    );
+
+    final spotifyNavigation = find.byKey(const ValueKey('navigation-Spotify'));
+    final homeNavigation = find.byKey(const ValueKey('navigation-Home'));
+    Text menuLabel(Finder navigation, String label) => tester.widget<Text>(
+      find.descendant(of: navigation, matching: find.text(label)),
+    );
+    void expectSameTypography(TextStyle? actual, TextStyle? expected) {
+      expect(actual?.fontFamily, expected?.fontFamily);
+      expect(actual?.fontSize, expected?.fontSize);
+      expect(actual?.fontWeight, expected?.fontWeight);
+      expect(actual?.fontStyle, expected?.fontStyle);
+      expect(actual?.letterSpacing, expected?.letterSpacing);
+    }
+
+    final inactiveSpotify = menuLabel(spotifyNavigation, 'Spotify');
+    final activeHome = menuLabel(homeNavigation, 'Home');
+    expectSameTypography(inactiveSpotify.style, activeHome.style);
+    expect(inactiveSpotify.style?.fontStyle, FontStyle.normal);
+    expect(inactiveSpotify.textAlign, activeHome.textAlign);
+    expect(inactiveSpotify.style?.color, Colors.white70);
+
+    await tester.tap(spotifyNavigation);
+    await tester.pumpAndSettle();
+
+    final activeSpotify = menuLabel(spotifyNavigation, 'Spotify');
+    final inactiveHome = menuLabel(homeNavigation, 'Home');
+    expectSameTypography(activeSpotify.style, inactiveHome.style);
+    expect(activeSpotify.style?.fontStyle, FontStyle.normal);
+    expect(activeSpotify.textAlign, inactiveHome.textAlign);
+    expect(activeSpotify.style?.color, Colors.white);
+    expect(
+      tester
+          .widget<Icon>(
+            find.descendant(of: spotifyNavigation, matching: find.byType(Icon)),
+          )
+          .color,
+      const Color(0xFFB9F66A),
+    );
+    expect(
+      tester.widget<Semantics>(spotifyNavigation).properties.selected,
+      isTrue,
+    );
   });
 }
