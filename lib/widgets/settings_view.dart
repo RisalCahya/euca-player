@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 
+import '../design_system.dart';
+
 const String eucaPlayerAppName = 'EUCA Player';
 const String eucaPlayerAppVersion = '1.0.0+1';
-const Color _settingsAccent = Color(0xFFB9F66A);
+const Color _settingsAccent = EucaColors.cyan;
 
 class SettingsView extends StatefulWidget {
   const SettingsView({
@@ -219,14 +221,10 @@ class _SettingsViewState extends State<SettingsView> {
     required IconData icon,
     required List<Widget> children,
   }) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xCC102526),
-        borderRadius: BorderRadius.circular(15),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-      ),
+    return AuroraSurface(
+      color: EucaColors.surfaceStrong,
+      radius: EucaRadii.medium,
+      padding: const EdgeInsets.all(EucaSpace.md),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -234,11 +232,15 @@ class _SettingsViewState extends State<SettingsView> {
             children: [
               Icon(icon, color: _settingsAccent, size: 19),
               const SizedBox(width: 9),
-              Text(
-                title,
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
               ),
             ],
@@ -251,16 +253,35 @@ class _SettingsViewState extends State<SettingsView> {
   }
 
   Widget _applicationInfoRow(String label, String value) {
-    return Row(
-      children: [
-        Expanded(
-          child: Text(
-            label,
-            style: const TextStyle(color: Colors.white60, fontSize: 11),
-          ),
-        ),
-        Text(value, style: const TextStyle(fontSize: 11)),
-      ],
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final labelStyle = const TextStyle(
+          color: EucaColors.secondaryText,
+          fontSize: 11,
+        );
+        final valueWidget = Text(
+          value,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 11),
+        );
+        if (constraints.maxWidth < 220) {
+          return Wrap(
+            spacing: EucaSpace.sm,
+            runSpacing: EucaSpace.xs,
+            children: [
+              Text(label, style: labelStyle),
+              valueWidget,
+            ],
+          );
+        }
+        return Row(
+          children: [
+            Expanded(child: Text(label, style: labelStyle)),
+            valueWidget,
+          ],
+        );
+      },
     );
   }
 

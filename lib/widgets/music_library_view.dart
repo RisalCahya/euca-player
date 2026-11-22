@@ -1,10 +1,9 @@
-import 'dart:ui';
-
 import 'package:flutter/material.dart';
 
+import '../design_system.dart';
 import '../models/track.dart';
 
-const Color _libraryLime = Color(0xFFB9F66A);
+const Color _libraryLime = EucaColors.cyan;
 
 enum _LibrarySortField { title, artist, album }
 
@@ -85,19 +84,9 @@ class _MusicLibraryViewState extends State<MusicLibraryView> {
   }
 
   Widget _glassPanel({required Widget child, double radius = 14}) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(radius),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-        child: Container(
-          decoration: BoxDecoration(
-            color: const Color(0x55142A2B),
-            borderRadius: BorderRadius.circular(radius),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-          ),
-          child: child,
-        ),
-      ),
+    return AuroraSurface(
+      radius: radius,
+      child: Material(color: Colors.transparent, child: child),
     );
   }
 
@@ -107,7 +96,7 @@ class _MusicLibraryViewState extends State<MusicLibraryView> {
       width: 48,
       height: 48,
       decoration: BoxDecoration(
-        color: const Color(0xFF28594F),
+        color: EucaColors.backgroundSoft,
         borderRadius: BorderRadius.circular(7),
       ),
       clipBehavior: Clip.antiAlias,
@@ -125,231 +114,282 @@ class _MusicLibraryViewState extends State<MusicLibraryView> {
   }
 
   Widget _trackRow(Track track, int index) {
-    return InkWell(
-      borderRadius: BorderRadius.circular(9),
-      onTap: () => widget.onTrackSelected(track),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-        child: Row(
-          children: [
-            SizedBox(
-              width: 26,
-              child: Text(
-                '${index + 1}'.padLeft(2, '0'),
-                style: const TextStyle(color: Colors.white38, fontSize: 10),
-              ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxWidth < 570;
+        return InkWell(
+          borderRadius: BorderRadius.circular(EucaRadii.small),
+          onTap: () => widget.onTrackSelected(track),
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: compact ? 6 : 10,
+              vertical: compact ? 7 : 8,
             ),
-            _artwork(track),
-            const SizedBox(width: 12),
-            Expanded(
-              flex: 5,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    track.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 11),
+            child: Row(
+              children: [
+                if (!compact)
+                  SizedBox(
+                    width: 26,
+                    child: Text(
+                      '${index + 1}'.padLeft(2, '0'),
+                      style: const TextStyle(
+                        color: EucaColors.subduedText,
+                        fontSize: 10,
+                      ),
+                    ),
                   ),
-                  const SizedBox(height: 4),
-                  Text(
-                    track.artist,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white54, fontSize: 9),
+                _artwork(track),
+                SizedBox(width: compact ? 8 : 12),
+                Expanded(
+                  flex: compact ? 1 : 5,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        track.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: EucaColors.text,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        compact
+                            ? '${track.artist} · ${track.album}'
+                            : track.artist,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: EucaColors.secondaryText,
+                          fontSize: 10,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (!compact) ...[
+                  const SizedBox(width: 12),
+                  Expanded(
+                    flex: 4,
+                    child: Text(
+                      track.album,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: EucaColors.secondaryText,
+                        fontSize: 10,
+                      ),
+                    ),
                   ),
                 ],
-              ),
+                SizedBox(
+                  width: compact ? 38 : 42,
+                  child: Text(
+                    _formatDuration(track.duration),
+                    textAlign: TextAlign.right,
+                    style: const TextStyle(
+                      color: EucaColors.subduedText,
+                      fontSize: 10,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Add to playlist',
+                  onPressed: () => widget.onAddTrackToPlaylist(track),
+                  constraints: compact
+                      ? const BoxConstraints.tightFor(width: 32, height: 36)
+                      : null,
+                  padding: compact ? EdgeInsets.zero : null,
+                  visualDensity: compact ? VisualDensity.compact : null,
+                  icon: const Icon(
+                    Icons.playlist_add_rounded,
+                    color: EucaColors.secondaryText,
+                    size: 19,
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(width: 12),
-            Expanded(
-              flex: 4,
-              child: Text(
-                track.album,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Colors.white70, fontSize: 10),
-              ),
-            ),
-            const SizedBox(width: 12),
-            SizedBox(
-              width: 42,
-              child: Text(
-                _formatDuration(track.duration),
-                textAlign: TextAlign.right,
-                style: const TextStyle(color: Colors.white54, fontSize: 10),
-              ),
-            ),
-            IconButton(
-              tooltip: 'Add to playlist',
-              onPressed: () => widget.onAddTrackToPlaylist(track),
-              icon: const Icon(
-                Icons.playlist_add,
-                color: Colors.white54,
-                size: 19,
-              ),
-            ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final tracks = _visibleTracks;
-    return Padding(
-      padding: const EdgeInsets.only(top: 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxWidth < 570;
+        return Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(
-                child: Text(
-                  widget.title,
-                  style: const TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.bold,
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      widget.title,
+                      style: Theme.of(context).textTheme.titleLarge,
+                    ),
+                  ),
+                  Text(
+                    '${tracks.length} ${tracks.length == 1 ? 'track' : 'tracks'}',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ],
+              ),
+              const SizedBox(height: EucaSpace.md),
+              Row(
+                children: [
+                  Expanded(
+                    child: _glassPanel(
+                      radius: EucaRadii.small,
+                      child: TextField(
+                        onChanged: (value) => setState(() => _query = value),
+                        style: const TextStyle(fontSize: 12),
+                        decoration: InputDecoration(
+                          hintText: widget.searchHint,
+                          hintStyle: const TextStyle(
+                            color: EucaColors.subduedText,
+                            fontSize: 10,
+                          ),
+                          prefixIcon: const Icon(
+                            Icons.search_rounded,
+                            size: 18,
+                            color: EucaColors.cyan,
+                          ),
+                          border: InputBorder.none,
+                          contentPadding: const EdgeInsets.symmetric(
+                            vertical: 13,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (widget.showSort) ...[
+                    const SizedBox(width: EucaSpace.sm),
+                    PopupMenuButton<_LibrarySortField>(
+                      tooltip: 'Sort library',
+                      onSelected: (field) => setState(() => _sortField = field),
+                      itemBuilder: (context) => _LibrarySortField.values
+                          .map(
+                            (field) => PopupMenuItem(
+                              value: field,
+                              child: Text('Sort by ${_sortLabel(field)}'),
+                            ),
+                          )
+                          .toList(),
+                      child: _glassPanel(
+                        radius: EucaRadii.small,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 12,
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.sort_rounded,
+                                size: 16,
+                                color: _libraryLime,
+                              ),
+                              if (!compact) ...[
+                                const SizedBox(width: 7),
+                                Text(
+                                  _sortLabel(_sortField),
+                                  style: const TextStyle(fontSize: 10),
+                                ),
+                              ],
+                              const Icon(Icons.arrow_drop_down, size: 17),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              if (!compact) ...[
+                const SizedBox(height: EucaSpace.sm),
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 48, vertical: 4),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        flex: 5,
+                        child: Text(
+                          'TITLE / ARTIST',
+                          style: TextStyle(
+                            color: EucaColors.subduedText,
+                            fontSize: 9,
+                            letterSpacing: 1,
+                          ),
+                        ),
+                      ),
+                      Expanded(
+                        flex: 4,
+                        child: Text(
+                          'ALBUM',
+                          style: TextStyle(
+                            color: EucaColors.subduedText,
+                            fontSize: 9,
+                            letterSpacing: 1,
+                          ),
+                        ),
+                      ),
+                      SizedBox(
+                        width: 42,
+                        child: Icon(
+                          Icons.access_time,
+                          color: EucaColors.subduedText,
+                          size: 14,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-              ),
-              Text(
-                '${tracks.length} ${tracks.length == 1 ? 'track' : 'tracks'}',
-                style: const TextStyle(color: Colors.white54, fontSize: 10),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          Row(
-            children: [
+              ],
+              const SizedBox(height: EucaSpace.xs),
               Expanded(
                 child: _glassPanel(
-                  radius: 10,
-                  child: TextField(
-                    onChanged: (value) => setState(() => _query = value),
-                    style: const TextStyle(fontSize: 11),
-                    decoration: InputDecoration(
-                      hintText: widget.searchHint,
-                      hintStyle: const TextStyle(
-                        color: Colors.white54,
-                        fontSize: 10,
-                      ),
-                      prefixIcon: Icon(Icons.search, size: 18),
-                      border: InputBorder.none,
-                      contentPadding: EdgeInsets.symmetric(vertical: 13),
-                    ),
-                  ),
+                  child: tracks.isEmpty
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(EucaSpace.md),
+                            child: Text(
+                              widget.tracks.isEmpty
+                                  ? widget.emptyMessage
+                                  : 'No tracks match your search.',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: EucaColors.secondaryText,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
+                        )
+                      : ListView.separated(
+                          padding: const EdgeInsets.symmetric(vertical: 6),
+                          itemCount: tracks.length,
+                          separatorBuilder: (context, index) => const Divider(
+                            height: 1,
+                            indent: 48,
+                            color: EucaColors.border,
+                          ),
+                          itemBuilder: (context, index) =>
+                              _trackRow(tracks[index], index),
+                        ),
                 ),
               ),
-              if (widget.showSort) ...[
-                const SizedBox(width: 10),
-                PopupMenuButton<_LibrarySortField>(
-                  tooltip: 'Sort library',
-                  onSelected: (field) => setState(() => _sortField = field),
-                  itemBuilder: (context) => _LibrarySortField.values
-                      .map(
-                        (field) => PopupMenuItem(
-                          value: field,
-                          child: Text('Sort by ${_sortLabel(field)}'),
-                        ),
-                      )
-                      .toList(),
-                  child: _glassPanel(
-                    radius: 10,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 12,
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(Icons.sort, size: 16, color: _libraryLime),
-                          const SizedBox(width: 7),
-                          Text(
-                            _sortLabel(_sortField),
-                            style: const TextStyle(fontSize: 10),
-                          ),
-                          const SizedBox(width: 4),
-                          const Icon(Icons.arrow_drop_down, size: 17),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ],
             ],
           ),
-          const SizedBox(height: 15),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 48, vertical: 4),
-            child: Row(
-              children: [
-                const Expanded(
-                  flex: 5,
-                  child: Text(
-                    'TITLE / ARTIST',
-                    style: TextStyle(
-                      color: Colors.white38,
-                      fontSize: 9,
-                      letterSpacing: 1,
-                    ),
-                  ),
-                ),
-                const Expanded(
-                  flex: 4,
-                  child: Text(
-                    'ALBUM',
-                    style: TextStyle(
-                      color: Colors.white38,
-                      fontSize: 9,
-                      letterSpacing: 1,
-                    ),
-                  ),
-                ),
-                const SizedBox(
-                  width: 42,
-                  child: Icon(
-                    Icons.access_time,
-                    color: Colors.white38,
-                    size: 14,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 5),
-          Expanded(
-            child: _glassPanel(
-              child: tracks.isEmpty
-                  ? Center(
-                      child: Text(
-                        widget.tracks.isEmpty
-                            ? widget.emptyMessage
-                            : 'No tracks match your search.',
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: Colors.white54,
-                          fontSize: 11,
-                        ),
-                      ),
-                    )
-                  : ListView.separated(
-                      padding: const EdgeInsets.symmetric(vertical: 6),
-                      itemCount: tracks.length,
-                      separatorBuilder: (context, index) => const Divider(
-                        height: 1,
-                        indent: 48,
-                        color: Colors.white10,
-                      ),
-                      itemBuilder: (context, index) =>
-                          _trackRow(tracks[index], index),
-                    ),
-            ),
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 }

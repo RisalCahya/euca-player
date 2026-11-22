@@ -1,11 +1,11 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
 
+import 'design_system.dart';
 import 'models/track.dart';
 import 'models/music_playlist.dart';
 import 'services/audio_playback_service.dart';
@@ -26,8 +26,8 @@ void main() {
   runApp(const EucaPlayerApp());
 }
 
-const Color lime = Color(0xFFB9F66A);
-const Color glass = Color(0xFF142A2B);
+const Color lime = EucaColors.cyan;
+const Color glass = EucaColors.surfaceStrong;
 
 class EucaPlayerApp extends StatelessWidget {
   const EucaPlayerApp({super.key});
@@ -37,11 +37,7 @@ class EucaPlayerApp extends StatelessWidget {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       title: 'EUCA Player',
-      theme: ThemeData(
-        brightness: Brightness.dark,
-        fontFamily: 'Segoe UI',
-        useMaterial3: true,
-      ),
+      theme: eucaTheme(),
       home: const EucaHome(),
     );
   }
@@ -911,23 +907,10 @@ class _EucaHomeState extends State<EucaHome> {
 
   Widget glassPanel({
     required Widget child,
-    double radius = 18,
-    Color color = const Color(0x331A3838),
+    double radius = EucaRadii.medium,
+    Color color = EucaColors.surface,
   }) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(radius),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-        child: Container(
-          decoration: BoxDecoration(
-            color: color,
-            borderRadius: BorderRadius.circular(radius),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-          ),
-          child: child,
-        ),
-      ),
-    );
+    return AuroraSurface(radius: radius, color: color, child: child);
   }
 
   @override
@@ -937,16 +920,21 @@ class _EucaHomeState extends State<EucaHome> {
         builder: (context, constraints) {
           final compactSidebar = constraints.maxWidth < 520;
           final sidebarWidth = compactSidebar
-              ? 64.0
+              ? (constraints.maxWidth < 360 ? 48.0 : 58.0)
               : constraints.maxWidth < 760
               ? 165.0
               : 205.0;
+          final horizontalPadding = constraints.maxWidth < 400 ? 8.0 : 14.0;
+          final verticalPadding = constraints.maxHeight < 560 ? 8.0 : 14.0;
           return Stack(
             children: [
               _background(),
               SafeArea(
                 child: Padding(
-                  padding: const EdgeInsets.all(14),
+                  padding: EdgeInsets.symmetric(
+                    horizontal: horizontalPadding,
+                    vertical: verticalPadding,
+                  ),
                   child: Column(
                     children: [
                       Expanded(
@@ -964,7 +952,7 @@ class _EucaHomeState extends State<EucaHome> {
                           ],
                         ),
                       ),
-                      const SizedBox(height: 12),
+                      SizedBox(height: constraints.maxHeight < 560 ? 7 : 12),
                       _bottomPlayer(),
                     ],
                   ),
@@ -984,16 +972,23 @@ class _EucaHomeState extends State<EucaHome> {
         Image.asset('assets/images/aurora.png', fit: BoxFit.cover),
         Container(
           decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                Colors.black.withValues(alpha: 0.30),
-                const Color(0xAA06191B),
-                Colors.black.withValues(alpha: 0.65),
-              ],
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xCC080E1C), Color(0xAA10132B), Color(0xE608121A)],
+              stops: [0, 0.52, 1],
             ),
           ),
+        ),
+        const Positioned(
+          top: -150,
+          right: -120,
+          child: _AuroraGlow(color: EucaColors.violet),
+        ),
+        const Positioned(
+          bottom: -190,
+          left: -150,
+          child: _AuroraGlow(color: EucaColors.teal),
         ),
       ],
     );
@@ -1003,7 +998,7 @@ class _EucaHomeState extends State<EucaHome> {
     return glassPanel(
       color: const Color(0x42102D2D),
       child: Padding(
-        padding: EdgeInsets.all(compact ? 10 : 20),
+        padding: EdgeInsets.all(compact ? 4 : 20),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -1046,65 +1041,19 @@ class _EucaHomeState extends State<EucaHome> {
                     const SizedBox(height: 12),
                     ...List.generate(menus.length, (index) {
                       final active = selectedMenu == index;
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 7),
-                        child: Semantics(
-                          key: ValueKey('navigation-${menus[index].$2}'),
-                          label: menus[index].$2,
-                          button: true,
-                          selected: active,
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(10),
-                            onTap: () => _selectMenu(index),
-                            child: Container(
-                              padding: EdgeInsets.symmetric(
-                                horizontal: compact ? 0 : 12,
-                                vertical: 12,
-                              ),
-                              decoration: BoxDecoration(
-                                color: active
-                                    ? lime.withValues(alpha: 0.13)
-                                    : Colors.transparent,
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Row(
-                                mainAxisAlignment: compact
-                                    ? MainAxisAlignment.center
-                                    : MainAxisAlignment.start,
-                                children: [
-                                  Tooltip(
-                                    message: compact ? menus[index].$2 : '',
-                                    child: Icon(
-                                      menus[index].$1,
-                                      size: 19,
-                                      color: active ? lime : Colors.white60,
-                                    ),
-                                  ),
-                                  if (!compact) ...[
-                                    const SizedBox(width: 12),
-                                    Expanded(
-                                      child: Text(
-                                        menus[index].$2,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        textAlign: TextAlign.start,
-                                        style: _menuTextStyle(active),
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
+                      return _navigationMenuItem(
+                        menus[index].$1,
+                        menus[index].$2,
+                        active: active,
+                        onTap: () => _selectMenu(index),
+                        compact: compact,
                       );
                     }),
-                    _sideItem(
+                    _navigationMenuItem(
                       Icons.headphones_rounded,
                       'Spotify',
                       active: selectedMenu == _spotifyMenu,
                       onTap: () => _selectMenu(_spotifyMenu),
-                      titleStyle: _menuTextStyle(selectedMenu == _spotifyMenu),
                       compact: compact,
                     ),
                     const SizedBox(height: 28),
@@ -1205,6 +1154,76 @@ class _EucaHomeState extends State<EucaHome> {
     height: 1,
   );
 
+  Widget _navigationMenuItem(
+    IconData icon,
+    String title, {
+    required bool active,
+    required VoidCallback onTap,
+    bool compact = false,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 7),
+      child: Semantics(
+        key: ValueKey('navigation-$title'),
+        label: title,
+        button: true,
+        selected: active,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(EucaRadii.small),
+          hoverColor: Colors.white.withValues(alpha: 0.045),
+          splashColor: EucaColors.cyan.withValues(alpha: 0.08),
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+            padding: EdgeInsets.symmetric(
+              horizontal: compact ? 0 : 12,
+              vertical: 12,
+            ),
+            decoration: BoxDecoration(
+              color: active
+                  ? EucaColors.cyan.withValues(alpha: 0.12)
+                  : Colors.transparent,
+              borderRadius: BorderRadius.circular(EucaRadii.small),
+              border: Border.all(
+                color: active
+                    ? EucaColors.cyan.withValues(alpha: 0.2)
+                    : Colors.transparent,
+              ),
+            ),
+            child: Row(
+              mainAxisAlignment: compact
+                  ? MainAxisAlignment.center
+                  : MainAxisAlignment.start,
+              children: [
+                Tooltip(
+                  message: compact ? title : '',
+                  child: Icon(
+                    icon,
+                    size: 19,
+                    color: active ? EucaColors.cyan : EucaColors.secondaryText,
+                  ),
+                ),
+                if (!compact) ...[
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.start,
+                      style: _menuTextStyle(active),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _sideItem(
     IconData icon,
     String title, {
@@ -1222,6 +1241,8 @@ class _EucaHomeState extends State<EucaHome> {
         selected: active,
         child: InkWell(
           borderRadius: BorderRadius.circular(8),
+          hoverColor: Colors.white.withValues(alpha: 0.045),
+          splashColor: EucaColors.cyan.withValues(alpha: 0.08),
           onTap: onTap,
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
@@ -1278,6 +1299,8 @@ class _EucaHomeState extends State<EucaHome> {
         selected: active,
         child: InkWell(
           borderRadius: BorderRadius.circular(8),
+          hoverColor: Colors.white.withValues(alpha: 0.045),
+          splashColor: EucaColors.cyan.withValues(alpha: 0.08),
           onTap: () => _openPlaylist(playlist),
           child: Container(
             padding: compact
@@ -1314,30 +1337,31 @@ class _EucaHomeState extends State<EucaHome> {
                     ),
                   ),
                 ],
-                PopupMenuButton<String>(
-                  tooltip: 'Playlist options',
-                  onSelected: (action) {
-                    if (action == 'rename') {
-                      _renamePlaylist(playlist);
-                    } else {
-                      _deletePlaylist(playlist);
-                    }
-                  },
-                  itemBuilder: (context) => const [
-                    PopupMenuItem(value: 'rename', child: Text('Rename')),
-                    PopupMenuItem(value: 'delete', child: Text('Delete')),
-                  ],
-                  icon: const Icon(
-                    Icons.more_vert,
-                    size: 16,
-                    color: Colors.white54,
+                if (!compact)
+                  PopupMenuButton<String>(
+                    tooltip: 'Playlist options',
+                    onSelected: (action) {
+                      if (action == 'rename') {
+                        _renamePlaylist(playlist);
+                      } else {
+                        _deletePlaylist(playlist);
+                      }
+                    },
+                    itemBuilder: (context) => const [
+                      PopupMenuItem(value: 'rename', child: Text('Rename')),
+                      PopupMenuItem(value: 'delete', child: Text('Delete')),
+                    ],
+                    icon: const Icon(
+                      Icons.more_vert,
+                      size: 16,
+                      color: Colors.white54,
+                    ),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 32,
+                      minHeight: 34,
+                    ),
                   ),
-                  padding: EdgeInsets.zero,
-                  constraints: BoxConstraints(
-                    minWidth: compact ? 28 : 32,
-                    minHeight: compact ? 28 : 34,
-                  ),
-                ),
               ],
             ),
           ),
@@ -1426,6 +1450,7 @@ class _EucaHomeState extends State<EucaHome> {
     if (selectedMenu == _playlistsMenu) {
       return PlaylistView(
         playlists: _playlists,
+        isLoading: _isLoadingPlaylists,
         activePlaylistId: _activePlaylistId,
         onCreatePlaylist: () => _createPlaylist(),
         onOpenPlaylist: _openPlaylist,
@@ -1452,96 +1477,113 @@ class _EucaHomeState extends State<EucaHome> {
       );
     }
 
+    return _homeDashboard();
+  }
+
+  Widget _homeDashboard() {
+    final recentTracks = _tracksForPaths(_recentTrackPaths);
     return Column(
       children: [
         _header(),
-        const SizedBox(height: 12),
+        const SizedBox(height: EucaSpace.md),
         Expanded(
           child: CustomScrollView(
             slivers: [
-              SliverToBoxAdapter(child: _artistBanner()),
-              const SliverToBoxAdapter(child: SizedBox(height: 15)),
+              SliverToBoxAdapter(child: _welcomeCard()),
+              const SliverToBoxAdapter(child: SizedBox(height: EucaSpace.lg)),
+              SliverToBoxAdapter(child: _homeSection('Quick access')),
+              const SliverToBoxAdapter(child: SizedBox(height: EucaSpace.sm)),
+              SliverToBoxAdapter(child: _quickAccess()),
+              const SliverToBoxAdapter(child: SizedBox(height: EucaSpace.lg)),
               SliverToBoxAdapter(
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Text(
-                      'Local Music',
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _isScanning ? null : _chooseMusicFolder,
-                      icon: const Icon(Icons.folder_open, size: 16),
-                      label: const Text('Choose folder'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: lime,
-                        side: BorderSide(color: lime.withValues(alpha: 0.45)),
-                        textStyle: const TextStyle(fontSize: 10),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 8,
-                        ),
-                      ),
-                    ),
-                  ],
+                child: _homeSection(
+                  'Recently played',
+                  trailing: TextButton(
+                    onPressed: () => _selectMenu(_recentlyPlayedMenu),
+                    child: const Text('View all'),
+                  ),
                 ),
               ),
-              if (_selectedFolder != null) ...[
-                const SliverToBoxAdapter(child: SizedBox(height: 5)),
+              const SliverToBoxAdapter(child: SizedBox(height: EucaSpace.sm)),
+              SliverToBoxAdapter(
+                child: recentTracks.isEmpty
+                    ? _emptyDashboardCard(
+                        _isLoadingRecentlyPlayed
+                            ? 'Loading your listening history...'
+                            : 'Tracks you play will appear here.',
+                        icon: Icons.history_rounded,
+                      )
+                    : Column(
+                        children: recentTracks
+                            .take(4)
+                            .map((track) => _recentItem(track, recentTracks))
+                            .toList(),
+                      ),
+              ),
+              const SliverToBoxAdapter(child: SizedBox(height: EucaSpace.lg)),
+              SliverToBoxAdapter(child: _homeSection('Your playlists')),
+              const SliverToBoxAdapter(child: SizedBox(height: EucaSpace.sm)),
+              SliverToBoxAdapter(child: _playlistHighlights()),
+              const SliverToBoxAdapter(child: SizedBox(height: EucaSpace.lg)),
+              SliverToBoxAdapter(
+                child: _homeSection(
+                  'From your library',
+                  trailing: TextButton(
+                    onPressed: () => _selectMenu(_libraryMenu),
+                    child: const Text('Open library'),
+                  ),
+                ),
+              ),
+              const SliverToBoxAdapter(child: SizedBox(height: EucaSpace.sm)),
+              SliverToBoxAdapter(child: _localHighlights()),
+              const SliverToBoxAdapter(child: SizedBox(height: EucaSpace.lg)),
+              SliverToBoxAdapter(
+                child: _homeSection(
+                  'Local Music',
+                  trailing: OutlinedButton.icon(
+                    onPressed: _isScanning ? null : _chooseMusicFolder,
+                    icon: const Icon(Icons.folder_open_rounded, size: 16),
+                    label: Text(
+                      _selectedFolder == null ? 'Choose folder' : 'Change',
+                    ),
+                  ),
+                ),
+              ),
+              if (_selectedFolder != null)
                 SliverToBoxAdapter(
-                  child: Align(
-                    alignment: Alignment.centerLeft,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 6),
                     child: Text(
                       _selectedFolder!,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white54,
-                        fontSize: 9,
-                      ),
+                      style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ),
                 ),
-                if (_metadataErrorCount > 0)
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Text(
-                        'Metadata could not be read for '
-                        '$_metadataErrorCount file(s).',
-                        style: const TextStyle(
-                          color: Colors.white54,
-                          fontSize: 9,
-                        ),
-                      ),
+              if (_metadataErrorCount > 0)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 5),
+                    child: Text(
+                      'Metadata could not be read for $_metadataErrorCount file(s).',
+                      style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ),
-                if (_failedFolderCount > 0)
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Text(
-                        'Could not scan $_failedFolderCount subfolder(s).',
-                        style: const TextStyle(
-                          color: Colors.white54,
-                          fontSize: 9,
-                        ),
-                      ),
+                ),
+              if (_failedFolderCount > 0)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      'Could not scan $_failedFolderCount subfolder(s).',
+                      style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ),
-              ],
-              const SliverToBoxAdapter(child: SizedBox(height: 10)),
+                ),
+              const SliverToBoxAdapter(child: SizedBox(height: EucaSpace.sm)),
               _trackListSliver(),
-              const SliverToBoxAdapter(child: SizedBox(height: 20)),
-              SliverToBoxAdapter(
-                child: _sectionHeader('Recommended for you', 'Explore'),
-              ),
-              const SliverToBoxAdapter(child: SizedBox(height: 12)),
-              SliverToBoxAdapter(child: _recommendations()),
-              const SliverToBoxAdapter(child: SizedBox(height: 20)),
+              const SliverToBoxAdapter(child: SizedBox(height: EucaSpace.xl)),
             ],
           ),
         ),
@@ -1550,172 +1592,383 @@ class _EucaHomeState extends State<EucaHome> {
   }
 
   Widget _header() {
-    return SizedBox(
-      height: 52,
-      child: Row(
-        children: [
-          _circleButton(Icons.chevron_left),
-          const SizedBox(width: 6),
-          _circleButton(Icons.chevron_right),
-          const SizedBox(width: 15),
-          Expanded(
-            child: glassPanel(
-              radius: 30,
-              child: const TextField(
-                style: TextStyle(fontSize: 12),
-                decoration: InputDecoration(
-                  hintText: 'Search songs, artists, albums...',
-                  hintStyle: TextStyle(color: Colors.white54, fontSize: 11),
-                  prefixIcon: Icon(Icons.search, size: 18),
-                  border: InputBorder.none,
-                  contentPadding: EdgeInsets.symmetric(vertical: 15),
-                ),
-              ),
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            'YOUR MUSIC SPACE',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: EucaColors.cyan,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 1.8,
             ),
           ),
-          const SizedBox(width: 12),
-          _circleButton(Icons.notifications_none),
+        ),
+        IconButton(
+          tooltip: 'Search local music',
+          onPressed: () => _selectMenu(_searchMenu),
+          icon: const Icon(Icons.search_rounded),
+          style: IconButton.styleFrom(
+            backgroundColor: EucaColors.surface,
+            foregroundColor: EucaColors.cyan,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _welcomeCard() {
+    final currentTrack = _currentTrack;
+    return AuroraSurface(
+      radius: EucaRadii.large,
+      color: const Color(0xB21B2944),
+      padding: const EdgeInsets.all(EucaSpace.lg),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final compact = constraints.maxWidth < 430;
+          final artwork = currentTrack?.artwork;
+          return Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _greeting(),
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: EucaColors.cyan,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: EucaSpace.xs),
+                    Text(
+                      'Good to have you here.',
+                      maxLines: 2,
+                      style: Theme.of(context).textTheme.headlineMedium
+                          ?.copyWith(fontSize: compact ? 22 : 28),
+                    ),
+                    const SizedBox(height: EucaSpace.xs),
+                    Text(
+                      currentTrack == null
+                          ? 'Pick up where you left off or explore your library.'
+                          : 'Now playing ${currentTrack.title} by ${currentTrack.artist}.',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                    const SizedBox(height: EucaSpace.md),
+                    FilledButton.icon(
+                      onPressed: _tracks.isEmpty
+                          ? _chooseMusicFolder
+                          : () => _selectMenu(_libraryMenu),
+                      icon: Icon(
+                        _tracks.isEmpty
+                            ? Icons.folder_open
+                            : Icons.library_music,
+                        size: 18,
+                      ),
+                      label: Text(
+                        _tracks.isEmpty ? 'Choose folder' : 'Explore library',
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (!compact) ...[
+                const SizedBox(width: EucaSpace.md),
+                Container(
+                  width: 116,
+                  height: 116,
+                  clipBehavior: Clip.antiAlias,
+                  decoration: BoxDecoration(
+                    color: EucaColors.backgroundSoft,
+                    borderRadius: BorderRadius.circular(EucaRadii.medium),
+                    border: Border.all(color: EucaColors.border),
+                  ),
+                  child: artwork == null
+                      ? const Icon(
+                          Icons.graphic_eq_rounded,
+                          size: 48,
+                          color: EucaColors.violet,
+                        )
+                      : Image.memory(
+                          artwork,
+                          fit: BoxFit.cover,
+                          cacheWidth: 232,
+                          cacheHeight: 232,
+                        ),
+                ),
+              ],
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  String _greeting() {
+    final hour = DateTime.now().hour;
+    if (hour < 12) return 'GOOD MORNING';
+    if (hour < 18) return 'GOOD AFTERNOON';
+    return 'GOOD EVENING';
+  }
+
+  Widget _homeSection(String title, {Widget? trailing}) {
+    return AuroraSectionHeading(title: title, trailing: trailing);
+  }
+
+  Widget _emptyDashboardCard(String message, {required IconData icon}) {
+    return AuroraSurface(
+      padding: const EdgeInsets.all(EucaSpace.md),
+      child: Row(
+        children: [
+          Icon(icon, color: EucaColors.subduedText, size: 20),
+          const SizedBox(width: EucaSpace.sm),
+          Expanded(
+            child: Text(message, style: Theme.of(context).textTheme.bodySmall),
+          ),
         ],
       ),
     );
   }
 
-  Widget _circleButton(IconData icon) {
-    return glassPanel(
-      radius: 30,
-      child: SizedBox(
-        width: 39,
-        height: 39,
-        child: Icon(icon, color: Colors.white70, size: 19),
-      ),
-    );
-  }
-
-  Widget _artistBanner() {
+  Widget _quickAccess() {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final compact = constraints.maxWidth < 420;
-        return Container(
-          height: 245,
-          clipBehavior: Clip.antiAlias,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(17),
-            gradient: const LinearGradient(
-              colors: [Color(0xFF123C37), Color(0xFF17665A), Color(0xFF102B38)],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-            ),
+        final cardWidth = constraints.maxWidth < 440
+            ? constraints.maxWidth
+            : (constraints.maxWidth - EucaSpace.sm) / 2;
+        final cards = [
+          _QuickAccessItem(
+            title: 'Your Library',
+            detail: '${_tracks.length} local tracks',
+            icon: Icons.library_music_rounded,
+            onTap: () => _selectMenu(_libraryMenu),
           ),
-          child: Stack(
-            children: [
-              Positioned(
-                right: 25,
-                top: -35,
-                child: Icon(
-                  Icons.nightlight_round,
-                  size: 210,
-                  color: Colors.white.withValues(alpha: 0.06),
-                ),
-              ),
-              Positioned(
-                right: 100,
-                bottom: -80,
-                child: Icon(
-                  Icons.landscape,
-                  size: 280,
-                  color: Colors.black.withValues(alpha: 0.18),
-                ),
-              ),
-              Padding(
-                padding: EdgeInsets.all(compact ? 14 : 25),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    Text(
-                      'FEATURED ARTIST',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: lime,
-                        fontSize: 9,
-                        letterSpacing: compact ? 1 : 2,
-                      ),
-                    ),
-                    SizedBox(height: compact ? 6 : 10),
-                    Row(
+          _QuickAccessItem(
+            title: 'Liked Songs',
+            detail: '${_favoriteTrackPaths.length} favorites',
+            icon: Icons.favorite_rounded,
+            onTap: () => _selectMenu(_likedSongsMenu),
+          ),
+          _QuickAccessItem(
+            title: 'Playlists',
+            detail: '${_playlists.length} playlists',
+            icon: Icons.queue_music_rounded,
+            onTap: () => _selectMenu(_playlistsMenu),
+          ),
+          _QuickAccessItem(
+            title: 'Spotify',
+            detail: 'Connect and listen',
+            icon: Icons.headphones_rounded,
+            onTap: () => _selectMenu(_spotifyMenu),
+          ),
+        ];
+        return Wrap(
+          spacing: EucaSpace.sm,
+          runSpacing: EucaSpace.sm,
+          children: cards.map((item) {
+            return SizedBox(
+              width: cardWidth,
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(EucaRadii.medium),
+                  onTap: item.onTap,
+                  child: AuroraSurface(
+                    radius: EucaRadii.medium,
+                    padding: const EdgeInsets.all(EucaSpace.md),
+                    child: Row(
                       children: [
-                        Flexible(
-                          child: Text(
-                            'The Weeknd',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: compact ? 20 : 30,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        const Icon(Icons.verified, color: lime, size: 19),
-                      ],
-                    ),
-                    const SizedBox(height: 7),
-                    Text(
-                      'Explore music and discover your favorites',
-                      maxLines: compact ? 2 : 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white70,
-                        fontSize: 11,
-                      ),
-                    ),
-                    SizedBox(height: compact ? 8 : 17),
-                    Wrap(
-                      spacing: 12,
-                      runSpacing: 8,
-                      children: [
-                        FilledButton.icon(
-                          onPressed: () {},
-                          icon: const Icon(Icons.play_arrow, size: 18),
-                          label: const Text('Explore'),
-                          style: FilledButton.styleFrom(
-                            backgroundColor: lime,
-                            foregroundColor: Colors.black,
-                          ),
-                        ),
-                        OutlinedButton(
-                          onPressed: () {},
-                          child: const Text(
-                            'Follow',
-                            style: TextStyle(color: Colors.white),
+                        Icon(item.icon, color: EucaColors.cyan, size: 21),
+                        const SizedBox(width: EucaSpace.sm),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                item.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.titleMedium,
+                              ),
+                              Text(
+                                item.detail,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ],
                           ),
                         ),
                       ],
                     ),
-                  ],
+                  ),
                 ),
               ),
-            ],
-          ),
+            );
+          }).toList(),
         );
       },
     );
   }
 
-  Widget _sectionHeader(String title, String action) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Text(
-          title,
-          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
-        ),
-        Text(
-          action,
-          style: const TextStyle(color: Colors.white54, fontSize: 10),
-        ),
-      ],
+  Widget _playlistHighlights() {
+    if (_playlists.isEmpty) {
+      return _emptyDashboardCard(
+        _isLoadingPlaylists
+            ? 'Loading your playlists...'
+            : 'Create a playlist to keep your favorite music together.',
+        icon: Icons.queue_music_rounded,
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final cardWidth = constraints.maxWidth < 440
+            ? constraints.maxWidth
+            : (constraints.maxWidth - EucaSpace.sm) / 2;
+        return Wrap(
+          spacing: EucaSpace.sm,
+          runSpacing: EucaSpace.sm,
+          children: _playlists.take(4).map((playlist) {
+            final track = playlist.tracks.firstOrNull;
+            return SizedBox(
+              width: cardWidth,
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(EucaRadii.medium),
+                  onTap: () => _openPlaylist(playlist),
+                  child: AuroraSurface(
+                    radius: EucaRadii.medium,
+                    padding: const EdgeInsets.all(EucaSpace.sm),
+                    child: Row(
+                      children: [
+                        _smallTrackArtwork(track),
+                        const SizedBox(width: EucaSpace.sm),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                playlist.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.titleMedium,
+                              ),
+                              Text(
+                                '${playlist.tracks.length} songs',
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Play ${playlist.name}',
+                          onPressed: playlist.tracks.isEmpty
+                              ? null
+                              : () => _playPlaylist(playlist),
+                          icon: const Icon(
+                            Icons.play_circle_fill_rounded,
+                            color: EucaColors.cyan,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }).toList(),
+        );
+      },
+    );
+  }
+
+  Widget _localHighlights() {
+    if (_tracks.isEmpty) {
+      return _emptyDashboardCard(
+        _isScanning
+            ? 'Scanning your local music folder...'
+            : 'Add a folder to see your music here.',
+        icon: Icons.folder_open_rounded,
+      );
+    }
+    return SizedBox(
+      height: 156,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: _tracks.length.clamp(0, 8).toInt(),
+        separatorBuilder: (context, index) =>
+            const SizedBox(width: EucaSpace.sm),
+        itemBuilder: (context, index) {
+          final track = _tracks[index];
+          return SizedBox(
+            width: 122,
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(EucaRadii.medium),
+                onTap: () => _playTrack(track),
+                child: AuroraSurface(
+                  radius: EucaRadii.medium,
+                  padding: const EdgeInsets.all(EucaSpace.sm),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: SizedBox(
+                          width: double.infinity,
+                          child: _smallTrackArtwork(track, size: 68),
+                        ),
+                      ),
+                      const SizedBox(height: EucaSpace.xs),
+                      Text(
+                        track.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      Text(
+                        track.artist,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _smallTrackArtwork(Track? track, {double size = 48}) {
+    final artwork = track?.artwork;
+    return Container(
+      width: size,
+      height: size,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: EucaColors.backgroundSoft,
+        borderRadius: BorderRadius.circular(EucaRadii.small),
+      ),
+      child: artwork == null
+          ? Icon(Icons.album_rounded, color: EucaColors.violet, size: size * .5)
+          : Image.memory(
+              artwork,
+              fit: BoxFit.cover,
+              cacheWidth: (size * 2).round(),
+              cacheHeight: (size * 2).round(),
+              errorBuilder: (context, error, stackTrace) => Icon(
+                Icons.album_rounded,
+                color: EucaColors.violet,
+                size: size * .5,
+              ),
+            ),
     );
   }
 
@@ -1763,9 +2016,9 @@ class _EucaHomeState extends State<EucaHome> {
 
     return DecoratedSliver(
       decoration: BoxDecoration(
-        color: const Color(0x331A3838),
-        borderRadius: BorderRadius.circular(13),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+        color: EucaColors.surface,
+        borderRadius: BorderRadius.circular(EucaRadii.medium),
+        border: Border.all(color: EucaColors.border),
       ),
       sliver: SliverPadding(
         padding: const EdgeInsets.symmetric(vertical: 6),
@@ -1796,19 +2049,7 @@ class _EucaHomeState extends State<EucaHome> {
                         ),
                       ),
                       const SizedBox(width: 8),
-                      Container(
-                        width: 36,
-                        height: 36,
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF28594F),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: const Icon(
-                          Icons.music_note,
-                          color: lime,
-                          size: 18,
-                        ),
-                      ),
+                      _smallTrackArtwork(track, size: 40),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Column(
@@ -1818,7 +2059,11 @@ class _EucaHomeState extends State<EucaHome> {
                               track.title,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 11),
+                              style: const TextStyle(
+                                color: EucaColors.text,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                             const SizedBox(height: 3),
                             Text(
@@ -1826,7 +2071,7 @@ class _EucaHomeState extends State<EucaHome> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
-                                color: Colors.white54,
+                                color: EucaColors.secondaryText,
                                 fontSize: 9,
                               ),
                             ),
@@ -1837,7 +2082,7 @@ class _EucaHomeState extends State<EucaHome> {
                       Text(
                         _formatDuration(track.duration),
                         style: const TextStyle(
-                          color: Colors.white54,
+                          color: EucaColors.subduedText,
                           fontSize: 10,
                         ),
                       ),
@@ -1866,48 +2111,10 @@ class _EucaHomeState extends State<EucaHome> {
         : '${(totalSeconds ~/ 60).toString().padLeft(2, '0')}:$seconds';
   }
 
-  Widget _recommendations() {
-    return SizedBox(
-      height: 125,
-      child: ListView(
-        scrollDirection: Axis.horizontal,
-        children: [
-          _recommendCard('After Hours', 'The Weeknd', 0xFF572E40),
-          _recommendCard('Starboy', 'The Weeknd', 0xFF35465D),
-          _recommendCard('Dawn FM', 'The Weeknd', 0xFF6B6744),
-        ],
-      ),
-    );
-  }
-
-  Widget _recommendCard(String title, String artist, int color) {
-    return Container(
-      width: 125,
-      margin: const EdgeInsets.only(right: 12),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: Color(color).withValues(alpha: 0.55),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Icon(Icons.album, size: 35, color: Colors.white70),
-          const Spacer(),
-          Text(title, style: const TextStyle(fontSize: 11)),
-          Text(
-            artist,
-            style: const TextStyle(color: Colors.white54, fontSize: 9),
-          ),
-        ],
-      ),
-    );
-  }
-
   Widget _rightPanel() {
     final recentTracks = _tracksForPaths(_recentTrackPaths);
     return glassPanel(
-      color: const Color(0x3D102526),
+      color: EucaColors.surfaceStrong,
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -1923,7 +2130,7 @@ class _EucaHomeState extends State<EucaHome> {
                 const SizedBox(width: 9),
                 const Expanded(
                   child: Text(
-                    'Music Lover',
+                    'EUCA Player',
                     style: TextStyle(fontWeight: FontWeight.w600, fontSize: 11),
                   ),
                 ),
@@ -1973,7 +2180,6 @@ class _EucaHomeState extends State<EucaHome> {
               'Spotify Connect',
               onTap: () => _selectMenu(_spotifyMenu),
             ),
-            _source(Icons.play_circle_outline, 'YouTube'),
             _source(
               Icons.folder_outlined,
               'Local Music',
@@ -2079,7 +2285,8 @@ class _EucaHomeState extends State<EucaHome> {
 
   Widget _wideBottomPlayer() {
     return SizedBox(
-      height: 100,
+      key: const ValueKey('local-mini-player-wide'),
+      height: 108,
       child: Row(
         children: [
           const SizedBox(width: 15),
@@ -2108,7 +2315,8 @@ class _EucaHomeState extends State<EucaHome> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  _currentTrack?.artist ?? 'Choose your favorite music',
+                  '${_currentTrack?.artist ?? 'Choose your favorite music'}'
+                  ' · LOCAL MUSIC',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(color: Colors.white54, fontSize: 9),
@@ -2227,7 +2435,8 @@ class _EucaHomeState extends State<EucaHome> {
                         ),
                         const SizedBox(height: 3),
                         Text(
-                          _currentTrack?.artist ?? 'Choose your favorite music',
+                          '${_currentTrack?.artist ?? 'Choose your favorite music'}'
+                          ' · LOCAL MUSIC',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -2298,10 +2507,10 @@ class _EucaHomeState extends State<EucaHome> {
             ),
             const SizedBox(height: 2),
             SizedBox(
-              height: 38,
+              height: 48,
               child: Center(child: _transportControls(compact: true)),
             ),
-            SizedBox(height: 26, child: _progressSlider()),
+            SizedBox(height: 24, child: _progressSlider()),
           ],
         ),
       ),
@@ -2523,6 +2732,42 @@ class _EucaHomeState extends State<EucaHome> {
           },
         );
       },
+    );
+  }
+}
+
+class _QuickAccessItem {
+  const _QuickAccessItem({
+    required this.title,
+    required this.detail,
+    required this.icon,
+    required this.onTap,
+  });
+
+  final String title;
+  final String detail;
+  final IconData icon;
+  final VoidCallback onTap;
+}
+
+class _AuroraGlow extends StatelessWidget {
+  const _AuroraGlow({required this.color});
+
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      child: Container(
+        width: 440,
+        height: 440,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          gradient: RadialGradient(
+            colors: [color.withValues(alpha: 0.14), color.withValues(alpha: 0)],
+          ),
+        ),
+      ),
     );
   }
 }

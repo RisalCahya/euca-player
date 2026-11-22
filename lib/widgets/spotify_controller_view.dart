@@ -1,12 +1,12 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui';
 
 import 'package:flutter/material.dart';
 
+import '../design_system.dart';
 import '../services/spotify_service.dart';
 
-const Color _spotifyLime = Color(0xFFB9F66A);
+const Color _spotifyLime = EucaColors.cyan;
 
 enum _SpotifySection { nowPlaying, search, queue, recentlyPlayed }
 
@@ -883,9 +883,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
         _recentlyPlayedError = null;
       });
     } on SpotifyServiceException catch (error) {
-      if (mounted &&
-          _isPageActive &&
-          generation == _recentlyPlayedGeneration) {
+      if (mounted && _isPageActive && generation == _recentlyPlayedGeneration) {
         setState(() {
           _recentlyPlayedError = _featureErrorMessage(
             error,
@@ -1006,21 +1004,10 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
     required Widget child,
     EdgeInsets padding = const EdgeInsets.all(18),
   }) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(18),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-        child: Container(
-          width: double.infinity,
-          padding: padding,
-          decoration: BoxDecoration(
-            color: const Color(0x331A3838),
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
-          ),
-          child: child,
-        ),
-      ),
+    return AuroraSurface(
+      radius: EucaRadii.large,
+      padding: padding,
+      child: SizedBox(width: double.infinity, child: child),
     );
   }
 
@@ -1129,7 +1116,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = constraints.maxWidth < 600;
-        final artworkSize = compact ? 152.0 : 196.0;
+        final artworkSize = compact ? 152.0 : 220.0;
         final artwork = _buildArtwork(
           track?.artworkUrl,
           artworkSize,
@@ -1372,7 +1359,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
                   selected: _selectedSection == section,
                   onSelected: (_) => _selectSection(section),
                   selectedColor: _spotifyLime.withValues(alpha: 0.18),
-                  backgroundColor: const Color(0x331A3838),
+                  backgroundColor: EucaColors.surface,
                   side: BorderSide(
                     color: _selectedSection == section
                         ? _spotifyLime.withValues(alpha: 0.55)
@@ -1836,7 +1823,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
         color: isError
-            ? const Color(0x33FFB4AB)
+            ? const Color(0x33FF9EAA)
             : Colors.white.withValues(alpha: 0.035),
         borderRadius: BorderRadius.circular(12),
       ),
@@ -1857,7 +1844,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
             child: Text(
               message,
               style: TextStyle(
-                color: isError ? const Color(0xFFFFB4AB) : Colors.white60,
+                color: isError ? EucaColors.error : EucaColors.secondaryText,
                 fontSize: 11,
               ),
             ),
@@ -2177,12 +2164,12 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
               margin: const EdgeInsets.only(top: 12),
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
               decoration: BoxDecoration(
-                color: const Color(0x33FFB4AB),
+                color: const Color(0x33FF9EAA),
                 borderRadius: BorderRadius.circular(12),
               ),
               child: Text(
                 _visibleError!,
-                style: const TextStyle(color: Color(0xFFFFB4AB), fontSize: 11),
+                style: const TextStyle(color: EucaColors.error, fontSize: 11),
               ),
             ),
           if (_isLoadingSession && account == null)

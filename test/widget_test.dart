@@ -333,7 +333,7 @@ class _MemorySpotifyService extends SpotifyService {
 }
 
 void main() {
-  testWidgets('shows Local Music and an idle player', (
+  testWidgets('shows the listening dashboard and an idle player', (
     WidgetTester tester,
   ) async {
     tester.view.physicalSize = const Size(1600, 1000);
@@ -344,7 +344,8 @@ void main() {
     await tester.pumpWidget(const EucaPlayerApp());
 
     expect(find.text('Choose folder'), findsOneWidget);
-    expect(find.text('Choose a folder to scan your music.'), findsOneWidget);
+    expect(find.text('Good to have you here.'), findsOneWidget);
+    expect(find.text('Quick access'), findsOneWidget);
     expect(find.text('Nothing playing'), findsOneWidget);
     expect(find.text('00:00'), findsOneWidget);
     expect(find.text('--:--'), findsOneWidget);
@@ -356,6 +357,60 @@ void main() {
     expect(find.byTooltip('No track playing'), findsOneWidget);
   });
 
+  testWidgets('mini player playback controls share a vertical center', (
+    WidgetTester tester,
+  ) async {
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.view.devicePixelRatio = 1;
+
+    for (final size in [const Size(480, 640), const Size(1280, 800)]) {
+      tester.view.physicalSize = size;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: EucaHome(
+            playlistService: _MemoryPlaylistService(),
+            favoriteService: _MemoryFavoriteService(),
+            recentlyPlayedService: _MemoryRecentlyPlayedService(),
+            settingsService: _MemorySettingsService(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final controls = [
+        find.byTooltip('Shuffle off'),
+        find.byTooltip('Previous'),
+        find.byTooltip('Play'),
+        find.byTooltip('Next'),
+        find.byTooltip('Repeat off'),
+      ];
+      final playRect = tester.getRect(controls[2]);
+      expect(playRect.width, 48);
+      expect(playRect.height, 48);
+      for (final control in controls) {
+        expect(
+          tester.getRect(control).center.dy,
+          closeTo(playRect.center.dy, 0.1),
+        );
+      }
+
+      expect(
+        tester.getRect(find.byTooltip('Seek playback position')).center.dy,
+        greaterThan(playRect.center.dy),
+      );
+      if (size.width >= 620) {
+        expect(
+          playRect.top -
+              tester
+                  .getRect(find.byKey(const ValueKey('local-mini-player-wide')))
+                  .top,
+          greaterThan(4),
+        );
+      }
+    }
+  });
+
   testWidgets('opens Music Library from the sidebar', (
     WidgetTester tester,
   ) async {
@@ -365,7 +420,7 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
 
     await tester.pumpWidget(const EucaPlayerApp());
-    await tester.tap(find.text('Your Library'));
+    await tester.tap(find.byKey(const ValueKey('navigation-Your Library')));
     await tester.pumpAndSettle();
 
     expect(find.text('Music Library'), findsOneWidget);
@@ -593,10 +648,12 @@ void main() {
     await tester.scrollUntilVisible(
       find.text('Large Track 299'),
       500,
-      scrollable: find.descendant(
-        of: find.byType(CustomScrollView).first,
-        matching: find.byType(Scrollable),
-      ),
+      scrollable: find
+          .descendant(
+            of: find.byType(CustomScrollView).first,
+            matching: find.byType(Scrollable),
+          )
+          .first,
     );
     await tester.pumpAndSettle();
     expect(find.text('Large Track 299'), findsOneWidget);
@@ -1900,6 +1957,21 @@ void main() {
 
     final inactiveSpotify = menuLabel(spotifyNavigation, 'Spotify');
     final activeHome = menuLabel(homeNavigation, 'Home');
+    final homeRect = tester.getRect(homeNavigation);
+    final searchRect = tester.getRect(
+      find.byKey(const ValueKey('navigation-Search')),
+    );
+    final settingsRect = tester.getRect(
+      find.byKey(const ValueKey('navigation-Settings')),
+    );
+    final spotifyRect = tester.getRect(spotifyNavigation);
+    expect(spotifyRect.left, homeRect.left);
+    expect(spotifyRect.width, homeRect.width);
+    expect(spotifyRect.height, homeRect.height);
+    expect(
+      spotifyRect.center.dy - settingsRect.center.dy,
+      closeTo(searchRect.center.dy - homeRect.center.dy, 0.1),
+    );
     expectSameTypography(inactiveSpotify.style, activeHome.style);
     expect(inactiveSpotify.style?.fontStyle, FontStyle.normal);
     expect(inactiveSpotify.textAlign, activeHome.textAlign);
@@ -1920,7 +1992,7 @@ void main() {
             find.descendant(of: spotifyNavigation, matching: find.byType(Icon)),
           )
           .color,
-      const Color(0xFFB9F66A),
+      const Color(0xFF65E6D2),
     );
     expect(
       tester.widget<Semantics>(spotifyNavigation).properties.selected,
@@ -1935,11 +2007,25 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     tester.view.devicePixelRatio = 1;
 
+    const responsiveTrack = Track(
+      path: 'music/responsive.mp3',
+      title: 'Responsive track',
+      artist: 'EUCA artist',
+      album: 'Responsive album',
+    );
+    final responsivePlaylist = MusicPlaylist(
+      id: 'responsive-playlist',
+      name: 'Responsive playlist',
+      tracks: const [responsiveTrack],
+    );
     final home = EucaHome(
-      playlistService: _MemoryPlaylistService(),
-      favoriteService: _MemoryFavoriteService(),
+      playlistService: _MemoryPlaylistService()
+        ..savedPlaylists = [responsivePlaylist],
+      favoriteService: _MemoryFavoriteService()..paths = {responsiveTrack.path},
       recentlyPlayedService: _MemoryRecentlyPlayedService(),
-      settingsService: _MemorySettingsService(),
+      settingsService: _MemorySettingsService()
+        ..settings = const AppSettings(musicFolderPath: 'test-music-folder'),
+      localMusicService: _MemoryLocalMusicService(const [responsiveTrack]),
       spotifyService: _MemorySpotifyService(),
     );
 
@@ -1952,7 +2038,68 @@ void main() {
       tester.view.physicalSize = size;
       await tester.pumpWidget(MaterialApp(home: home));
       await tester.pumpAndSettle();
-      expect(tester.takeException(), isNull, reason: 'Overflow at $size');
+      final layoutException = tester.takeException();
+      final exceptionDetails = layoutException is FlutterError
+          ? layoutException.diagnostics
+                .map((diagnostic) => diagnostic.toString())
+                .join('\n')
+          : '$layoutException';
+      expect(
+        layoutException,
+        isNull,
+        reason: 'Overflow at $size: $exceptionDetails',
+      );
+
+      for (final item in [
+        'Search',
+        'Your Library',
+        'Liked Songs',
+        'Recently Played',
+        'Albums',
+        'Playlists',
+        'Spotify',
+        'Settings',
+        'Home',
+      ]) {
+        final navigation = find.byKey(ValueKey('navigation-$item'));
+        await tester.ensureVisible(navigation);
+        await tester.tap(navigation);
+        await tester.pumpAndSettle();
+        final navigationException = tester.takeException();
+        expect(
+          navigationException,
+          isNull,
+          reason: 'Navigation to $item overflowed at $size',
+        );
+      }
+
+      final albumsNavigation = find.byKey(const ValueKey('navigation-Albums'));
+      await tester.ensureVisible(albumsNavigation);
+      await tester.tap(albumsNavigation);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Responsive album').first);
+      await tester.pumpAndSettle();
+      expect(find.text('Responsive track'), findsOneWidget);
+      expect(
+        tester.takeException(),
+        isNull,
+        reason: 'Album details overflowed at $size',
+      );
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+
+      final playlistNavigation = find.byKey(
+        const ValueKey('navigation-playlist-responsive-playlist'),
+      );
+      await tester.ensureVisible(playlistNavigation);
+      await tester.tap(playlistNavigation);
+      await tester.pumpAndSettle();
+      expect(find.text('Responsive track'), findsOneWidget);
+      expect(
+        tester.takeException(),
+        isNull,
+        reason: 'Playlist detail overflowed at $size',
+      );
     }
   });
 }
