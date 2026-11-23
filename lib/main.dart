@@ -21,6 +21,7 @@ import 'widgets/playlist_name_dialog.dart';
 import 'widgets/playlist_view.dart';
 import 'widgets/settings_view.dart';
 import 'widgets/spotify_controller_view.dart';
+import 'widgets/spotify_player_bridge.dart';
 
 void main() {
   runApp(const EucaPlayerApp());
@@ -28,6 +29,8 @@ void main() {
 
 const Color lime = EucaColors.cyan;
 const Color glass = EucaColors.surfaceStrong;
+
+enum _PlaybackSource { none, local, spotify }
 
 class EucaPlayerApp extends StatelessWidget {
   const EucaPlayerApp({super.key});
@@ -67,8 +70,16 @@ class EucaHome extends StatefulWidget {
 
 class _EucaHomeState extends State<EucaHome> {
   int selectedMenu = _homeMenu;
+  bool _hasOpenedSpotify = false;
+  _PlaybackSource _playbackSource = _PlaybackSource.none;
+  final SpotifyPlayerBridge _spotifyPlayerBridge = SpotifyPlayerBridge();
+  SpotifyUniversalPlayback _spotifyPlayback =
+      const SpotifyUniversalPlayback.empty();
+  Duration? _spotifySeekPosition;
+  Timer? _spotifyPlayerProgressTimer;
   double volume = 0.7;
   double _lastNonMutedVolume = 0.7;
+  int _lastSpotifyVolume = 50;
   late final LocalMusicService _localMusicService =
       widget.localMusicService ?? LocalMusicService();
   late final PlaylistService _playlistService =
@@ -128,9 +139,19 @@ class _EucaHomeState extends State<EucaHome> {
 
   AudioPlaybackService get _player => _audioPlayer ??= AudioPlaybackService();
 
+  bool get _isSpotifySource => _playbackSource == _PlaybackSource.spotify;
+
+  double get _universalVolume => _isSpotifySource
+      ? ((_spotifyPlayback.volumePercent ?? _lastSpotifyVolume) / 100)
+            .clamp(0.0, 1.0)
+            .toDouble()
+      : volume;
+
   @override
   void initState() {
     super.initState();
+    _spotifyPlayerBridge.addListener(_handleSpotifyPlaybackChanged);
+    _spotifyPlayerBridge.onSourceActivated = _activateSpotifySource;
     _playlistsReady = _loadPlaylists();
     _favoritesReady = _loadFavorites();
     _recentlyPlayedReady = _loadRecentlyPlayed();
@@ -143,6 +164,11 @@ class _EucaHomeState extends State<EucaHome> {
 
   @override
   void dispose() {
+    _spotifyPlayerBridge
+      ..removeListener(_handleSpotifyPlaybackChanged)
+      ..clearCommands()
+      ..dispose();
+    _spotifyPlayerProgressTimer?.cancel();
     unawaited(_playbackErrorSubscription?.cancel());
     unawaited(_currentIndexSubscription?.cancel());
     if (_audioPlayer != null) {
@@ -150,6 +176,54 @@ class _EucaHomeState extends State<EucaHome> {
     }
     _spotifyService?.dispose();
     super.dispose();
+  }
+
+  void _handleSpotifyPlaybackChanged() {
+    if (!mounted) return;
+    final playback = _spotifyPlayerBridge.playback;
+    setState(() {
+      _spotifyPlayback = playback;
+      if (playback.volumePercent != null && playback.volumePercent! > 0) {
+        _lastSpotifyVolume = playback.volumePercent!;
+      }
+      if (selectedMenu == _spotifyMenu &&
+          playback.isConnected &&
+          playback.track != null &&
+          (playback.isPlaying || !(_audioPlayer?.isPlaying ?? false))) {
+        _playbackSource = _PlaybackSource.spotify;
+      }
+      if (_isSpotifySource && !playback.isConnected) {
+        _playbackSource = _currentTrack == null
+            ? _PlaybackSource.none
+            : _PlaybackSource.local;
+      }
+    });
+    _syncSpotifyPlayerProgressTimer();
+  }
+
+  void _activateSpotifySource() {
+    if (!mounted) return;
+    setState(() => _playbackSource = _PlaybackSource.spotify);
+    _syncSpotifyPlayerProgressTimer();
+  }
+
+  void _syncSpotifyPlayerProgressTimer() {
+    if (!_isSpotifySource || !_spotifyPlayback.isPlaying) {
+      _spotifyPlayerProgressTimer?.cancel();
+      _spotifyPlayerProgressTimer = null;
+      return;
+    }
+    _spotifyPlayerProgressTimer ??= Timer.periodic(const Duration(seconds: 1), (
+      _,
+    ) {
+      if (!mounted) return;
+      if (!_isSpotifySource || !_spotifyPlayback.isPlaying) {
+        _spotifyPlayerProgressTimer?.cancel();
+        _spotifyPlayerProgressTimer = null;
+        return;
+      }
+      setState(() {});
+    });
   }
 
   Future<void> _loadPlaylists() async {
@@ -361,7 +435,11 @@ class _EucaHomeState extends State<EucaHome> {
       await _player.setVolume(volume);
       await _player.playQueue(_playbackQueue, index);
       if (mounted) {
-        setState(() => _currentTrack = track);
+        setState(() {
+          _currentTrack = track;
+          _playbackSource = _PlaybackSource.local;
+        });
+        _syncSpotifyPlayerProgressTimer();
       }
       await _recordRecentlyPlayed(track);
     } on PlayerException catch (error) {
@@ -406,7 +484,15 @@ class _EucaHomeState extends State<EucaHome> {
           ? _playbackQueue[index]
           : null;
       if (mounted && track != _currentTrack) {
-        setState(() => _currentTrack = track);
+        setState(() {
+          _currentTrack = track;
+          if (track != null) {
+            _playbackSource = _PlaybackSource.local;
+          } else if (_playbackSource == _PlaybackSource.local) {
+            _playbackSource = _PlaybackSource.none;
+          }
+        });
+        _syncSpotifyPlayerProgressTimer();
         if (!_isStartingPlayback && track != null && _player.isPlaying) {
           unawaited(_recordRecentlyPlayed(track));
         }
@@ -472,6 +558,62 @@ class _EucaHomeState extends State<EucaHome> {
     } else {
       await _setVolume(_lastNonMutedVolume);
     }
+  }
+
+  void _setUniversalVolume(double value) {
+    if (_isSpotifySource) {
+      final percent = (value * 100).round().clamp(0, 100).toInt();
+      if (percent > 0) {
+        _lastSpotifyVolume = percent;
+      }
+      _spotifyPlayerBridge.onVolumeChanged?.call(percent);
+      return;
+    }
+    unawaited(_setVolume(value));
+  }
+
+  void _toggleUniversalMute() {
+    if (!_isSpotifySource) {
+      unawaited(_toggleMute());
+      return;
+    }
+    final currentVolume = _universalVolume;
+    _setUniversalVolume(currentVolume > 0 ? 0 : _lastSpotifyVolume / 100);
+  }
+
+  String get _universalTrackTitle {
+    if (_isSpotifySource) {
+      return _spotifyPlayback.track?.name ?? 'Nothing playing';
+    }
+    return _currentTrack?.title ?? 'Nothing playing';
+  }
+
+  String get _universalTrackArtist {
+    if (_isSpotifySource) {
+      return _spotifyPlayback.track?.artists.join(', ') ??
+          'Waiting for Spotify playback';
+    }
+    return _currentTrack?.artist ?? 'Choose your favorite music';
+  }
+
+  bool get _hasUniversalTrack =>
+      _isSpotifySource ? _spotifyPlayback.track != null : _currentTrack != null;
+
+  bool get _canChangeUniversalVolume =>
+      !_isSpotifySource || _spotifyPlayback.canChangeVolume;
+
+  String get _sourceLabel => switch (_playbackSource) {
+    _PlaybackSource.local => 'LOCAL MUSIC',
+    _PlaybackSource.spotify => 'SPOTIFY CONNECT',
+    _PlaybackSource.none => 'NOTHING PLAYING',
+  };
+
+  Duration? get _universalDuration {
+    if (_isSpotifySource) {
+      final durationMs = _spotifyPlayback.track?.durationMs;
+      return durationMs == null ? null : Duration(milliseconds: durationMs);
+    }
+    return _currentTrack?.duration;
   }
 
   Future<bool> _setDefaultVolume(double value) async {
@@ -900,6 +1042,7 @@ class _EucaHomeState extends State<EucaHome> {
   void _selectMenu(int menu) {
     setState(() {
       selectedMenu = menu;
+      _hasOpenedSpotify |= menu == _spotifyMenu;
       _activePlaylistId = null;
       _libraryTargetPlaylistId = null;
     });
@@ -945,7 +1088,30 @@ class _EucaHomeState extends State<EucaHome> {
                               child: _sidebar(compact: compactSidebar),
                             ),
                             SizedBox(width: compactSidebar ? 8 : 12),
-                            Expanded(child: _mainContent()),
+                            Expanded(
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  if (selectedMenu != _spotifyMenu)
+                                    _mainContent(),
+                                  if (_hasOpenedSpotify)
+                                    TickerMode(
+                                      enabled: selectedMenu == _spotifyMenu,
+                                      child: Offstage(
+                                        offstage: selectedMenu != _spotifyMenu,
+                                        child: SpotifyControllerView(
+                                          service: _spotifyService ??=
+                                              widget.spotifyService ??
+                                              SpotifyService(),
+                                          isActive:
+                                              selectedMenu == _spotifyMenu,
+                                          playerBridge: _spotifyPlayerBridge,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
                             const SizedBox(width: 12),
                             if (constraints.maxWidth > 1050)
                               SizedBox(width: 225, child: _rightPanel()),
@@ -1376,12 +1542,6 @@ class _EucaHomeState extends State<EucaHome> {
   }
 
   Widget _mainContent() {
-    if (selectedMenu == _spotifyMenu) {
-      return SpotifyControllerView(
-        service: _spotifyService ??= widget.spotifyService ?? SpotifyService(),
-      );
-    }
-
     if (selectedMenu == _searchMenu) {
       return MusicLibraryView(
         key: const ValueKey('search-library'),
@@ -2285,7 +2445,7 @@ class _EucaHomeState extends State<EucaHome> {
 
   Widget _wideBottomPlayer() {
     return SizedBox(
-      key: const ValueKey('local-mini-player-wide'),
+      key: const ValueKey('universal-player-wide'),
       height: 108,
       child: Row(
         children: [
@@ -2308,15 +2468,14 @@ class _EucaHomeState extends State<EucaHome> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  _currentTrack?.title ?? 'Nothing playing',
+                  _universalTrackTitle,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontSize: 11),
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  '${_currentTrack?.artist ?? 'Choose your favorite music'}'
-                  ' · LOCAL MUSIC',
+                  '$_universalTrackArtist · $_sourceLabel',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(color: Colors.white54, fontSize: 9),
@@ -2324,32 +2483,33 @@ class _EucaHomeState extends State<EucaHome> {
               ],
             ),
           ),
-          IconButton(
-            tooltip: _currentTrack == null
-                ? 'No track playing'
-                : _favoriteTrackPaths.contains(_currentTrack!.path)
-                ? 'Remove from favorites'
-                : 'Add to favorites',
-            onPressed:
-                _currentTrack == null ||
-                    _isSavingFavorites ||
-                    _isLoadingFavorites
-                ? null
-                : _toggleFavorite,
-            style: _playerButtonStyle,
-            icon: Icon(
-              _currentTrack != null &&
-                      _favoriteTrackPaths.contains(_currentTrack!.path)
-                  ? Icons.favorite
-                  : Icons.favorite_border,
-              color:
-                  _currentTrack != null &&
-                      _favoriteTrackPaths.contains(_currentTrack!.path)
-                  ? lime
-                  : Colors.white60,
-              size: 18,
+          if (!_isSpotifySource)
+            IconButton(
+              tooltip: _currentTrack == null
+                  ? 'No track playing'
+                  : _favoriteTrackPaths.contains(_currentTrack!.path)
+                  ? 'Remove from favorites'
+                  : 'Add to favorites',
+              onPressed:
+                  _currentTrack == null ||
+                      _isSavingFavorites ||
+                      _isLoadingFavorites
+                  ? null
+                  : _toggleFavorite,
+              style: _playerButtonStyle,
+              icon: Icon(
+                _currentTrack != null &&
+                        _favoriteTrackPaths.contains(_currentTrack!.path)
+                    ? Icons.favorite
+                    : Icons.favorite_border,
+                color:
+                    _currentTrack != null &&
+                        _favoriteTrackPaths.contains(_currentTrack!.path)
+                    ? lime
+                    : Colors.white60,
+                size: 18,
+              ),
             ),
-          ),
           Expanded(
             flex: 4,
             child: Column(
@@ -2359,17 +2519,17 @@ class _EucaHomeState extends State<EucaHome> {
           ),
           const Spacer(),
           IconButton(
-            tooltip: volume == 0 ? 'Unmute' : 'Mute',
-            onPressed: _toggleMute,
+            tooltip: _universalVolume == 0 ? 'Unmute' : 'Mute',
+            onPressed: _canChangeUniversalVolume ? _toggleUniversalMute : null,
             style: _playerButtonStyle,
             icon: Icon(
-              volume == 0
+              _universalVolume == 0
                   ? Icons.volume_off
-                  : volume < 0.5
+                  : _universalVolume < 0.5
                   ? Icons.volume_down
                   : Icons.volume_up,
               size: 17,
-              color: volume == 0 ? lime : Colors.white70,
+              color: _universalVolume == 0 ? lime : Colors.white70,
             ),
           ),
           SizedBox(
@@ -2383,9 +2543,12 @@ class _EucaHomeState extends State<EucaHome> {
               child: Tooltip(
                 message: 'Volume',
                 child: Slider(
-                  value: volume,
-                  label: '${(volume * 100).round()}%',
-                  onChanged: _setVolume,
+                  key: const ValueKey('universal-volume'),
+                  value: _universalVolume,
+                  label: '${(_universalVolume * 100).round()}%',
+                  onChanged: _canChangeUniversalVolume
+                      ? _setUniversalVolume
+                      : null,
                   activeColor: lime,
                   inactiveColor: Colors.white24,
                 ),
@@ -2428,15 +2591,14 @@ class _EucaHomeState extends State<EucaHome> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          _currentTrack?.title ?? 'Nothing playing',
+                          _universalTrackTitle,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(fontSize: 11),
                         ),
                         const SizedBox(height: 3),
                         Text(
-                          '${_currentTrack?.artist ?? 'Choose your favorite music'}'
-                          ' · LOCAL MUSIC',
+                          '$_universalTrackArtist · $_sourceLabel',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -2447,36 +2609,39 @@ class _EucaHomeState extends State<EucaHome> {
                       ],
                     ),
                   ),
-                  IconButton(
-                    tooltip: _currentTrack == null
-                        ? 'No track playing'
-                        : isFavorite
-                        ? 'Remove from favorites'
-                        : 'Add to favorites',
-                    onPressed:
-                        _currentTrack == null ||
-                            _isSavingFavorites ||
-                            _isLoadingFavorites
-                        ? null
-                        : _toggleFavorite,
-                    style: _compactPlayerButtonStyle,
-                    icon: Icon(
-                      isFavorite ? Icons.favorite : Icons.favorite_border,
-                      color: isFavorite ? lime : Colors.white60,
-                      size: 17,
+                  if (!_isSpotifySource)
+                    IconButton(
+                      tooltip: _currentTrack == null
+                          ? 'No track playing'
+                          : isFavorite
+                          ? 'Remove from favorites'
+                          : 'Add to favorites',
+                      onPressed:
+                          _currentTrack == null ||
+                              _isSavingFavorites ||
+                              _isLoadingFavorites
+                          ? null
+                          : _toggleFavorite,
+                      style: _compactPlayerButtonStyle,
+                      icon: Icon(
+                        isFavorite ? Icons.favorite : Icons.favorite_border,
+                        color: isFavorite ? lime : Colors.white60,
+                        size: 17,
+                      ),
                     ),
-                  ),
                   IconButton(
-                    tooltip: volume == 0 ? 'Unmute' : 'Mute',
-                    onPressed: _toggleMute,
+                    tooltip: _universalVolume == 0 ? 'Unmute' : 'Mute',
+                    onPressed: _canChangeUniversalVolume
+                        ? _toggleUniversalMute
+                        : null,
                     style: _compactPlayerButtonStyle,
                     icon: Icon(
-                      volume == 0
+                      _universalVolume == 0
                           ? Icons.volume_off
-                          : volume < 0.5
+                          : _universalVolume < 0.5
                           ? Icons.volume_down
                           : Icons.volume_up,
-                      color: volume == 0 ? lime : Colors.white70,
+                      color: _universalVolume == 0 ? lime : Colors.white70,
                       size: 17,
                     ),
                   ),
@@ -2493,9 +2658,12 @@ class _EucaHomeState extends State<EucaHome> {
                       child: Tooltip(
                         message: 'Volume',
                         child: Slider(
-                          value: volume,
-                          label: '${(volume * 100).round()}%',
-                          onChanged: _setVolume,
+                          key: const ValueKey('universal-volume'),
+                          value: _universalVolume,
+                          label: '${(_universalVolume * 100).round()}%',
+                          onChanged: _canChangeUniversalVolume
+                              ? _setUniversalVolume
+                              : null,
                           activeColor: lime,
                           inactiveColor: Colors.white24,
                         ),
@@ -2518,6 +2686,18 @@ class _EucaHomeState extends State<EucaHome> {
   }
 
   Widget _currentArtwork() {
+    if (_isSpotifySource) {
+      final artworkUrl = _spotifyPlayback.track?.artworkUrl;
+      if (artworkUrl == null || artworkUrl.isEmpty) {
+        return const Icon(Icons.album, color: lime, size: 27);
+      }
+      return Image.network(
+        artworkUrl,
+        fit: BoxFit.cover,
+        errorBuilder: (context, error, stackTrace) =>
+            const Icon(Icons.album, color: lime, size: 27),
+      );
+    }
     final artwork = _currentTrack?.artwork;
     if (artwork == null) {
       return const Icon(Icons.album, color: lime, size: 27);
@@ -2531,6 +2711,61 @@ class _EucaHomeState extends State<EucaHome> {
   }
 
   Widget _transportControls({bool compact = false}) {
+    if (_isSpotifySource) {
+      final buttonStyle = compact
+          ? _compactPlayerButtonStyle
+          : _playerButtonStyle;
+      final enabled = _spotifyPlayback.canControl;
+      return Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(
+            key: const ValueKey('universal-spotify-previous'),
+            tooltip: 'Previous',
+            onPressed: enabled
+                ? () => unawaited(_spotifyPlayerBridge.onPrevious?.call())
+                : null,
+            style: buttonStyle,
+            icon: const Icon(Icons.skip_previous, size: 23),
+          ),
+          Container(
+            decoration: const BoxDecoration(
+              color: lime,
+              shape: BoxShape.circle,
+            ),
+            child: IconButton(
+              key: const ValueKey('universal-spotify-play-pause'),
+              onPressed: enabled
+                  ? () =>
+                        unawaited(_spotifyPlayerBridge.onTogglePlayback?.call())
+                  : null,
+              tooltip: _spotifyPlayback.isPlaying ? 'Pause' : 'Play',
+              style: IconButton.styleFrom(
+                padding: EdgeInsets.zero,
+                minimumSize: const Size.square(48),
+                overlayColor: Colors.black.withValues(alpha: 0.14),
+              ),
+              icon: Icon(
+                _spotifyPlayback.isPlaying ? Icons.pause : Icons.play_arrow,
+                color: Colors.black,
+                size: 22,
+              ),
+            ),
+          ),
+          IconButton(
+            key: const ValueKey('universal-spotify-next'),
+            tooltip: 'Next',
+            onPressed: enabled
+                ? () => unawaited(_spotifyPlayerBridge.onNext?.call())
+                : null,
+            style: buttonStyle,
+            icon: const Icon(Icons.skip_next, size: 23),
+          ),
+        ],
+      );
+    }
+
     final buttonStyle = compact
         ? _compactPlayerButtonStyle
         : _playerButtonStyle;
@@ -2545,7 +2780,7 @@ class _EucaHomeState extends State<EucaHome> {
             final shuffleEnabled = snapshot.data ?? false;
             return IconButton(
               tooltip: shuffleEnabled ? 'Shuffle on' : 'Shuffle off',
-              onPressed: _currentTrack == null
+              onPressed: !_hasUniversalTrack
                   ? null
                   : () => _runPlaybackAction(_player.toggleShuffle),
               style: buttonStyle,
@@ -2559,7 +2794,7 @@ class _EucaHomeState extends State<EucaHome> {
         ),
         IconButton(
           tooltip: 'Previous',
-          onPressed: _currentTrack == null
+          onPressed: !_hasUniversalTrack
               ? null
               : () => _runPlaybackAction(_player.seekToPrevious),
           style: buttonStyle,
@@ -2576,7 +2811,7 @@ class _EucaHomeState extends State<EucaHome> {
                 shape: BoxShape.circle,
               ),
               child: IconButton(
-                onPressed: _currentTrack == null ? null : _togglePlayback,
+                onPressed: !_hasUniversalTrack ? null : _togglePlayback,
                 tooltip: isPlaying ? 'Pause' : 'Play',
                 style: IconButton.styleFrom(
                   padding: EdgeInsets.zero,
@@ -2601,7 +2836,7 @@ class _EucaHomeState extends State<EucaHome> {
               initialData: _audioPlayer?.currentIndex,
               builder: (context, _) {
                 final canSkipNext =
-                    _currentTrack != null && (_audioPlayer?.hasNext ?? false);
+                    _hasUniversalTrack && (_audioPlayer?.hasNext ?? false);
                 return IconButton(
                   tooltip: 'Next',
                   onPressed: canSkipNext
@@ -2625,7 +2860,7 @@ class _EucaHomeState extends State<EucaHome> {
                 LoopMode.all => 'Repeat all',
                 LoopMode.one => 'Repeat one',
               },
-              onPressed: _currentTrack == null
+              onPressed: !_hasUniversalTrack
                   ? null
                   : () => _runPlaybackAction(_player.cycleLoopMode),
               style: buttonStyle,
@@ -2642,6 +2877,9 @@ class _EucaHomeState extends State<EucaHome> {
   }
 
   Widget _progressSlider() {
+    if (_isSpotifySource) {
+      return _spotifyProgressSlider();
+    }
     return StreamBuilder<Duration>(
       stream: _audioPlayer?.positionStream,
       initialData: Duration.zero,
@@ -2732,6 +2970,87 @@ class _EucaHomeState extends State<EucaHome> {
           },
         );
       },
+    );
+  }
+
+  Widget _spotifyProgressSlider() {
+    final duration = _universalDuration;
+    final maxSeconds = duration == null || duration <= Duration.zero
+        ? 1.0
+        : duration.inMilliseconds / 1000;
+    final position =
+        _spotifySeekPosition ??
+        Duration(milliseconds: _spotifyPlayback.progressMs);
+    final value = position.inMilliseconds
+        .clamp(0, (maxSeconds * 1000).round())
+        .toDouble();
+    final canSeek = _spotifyPlayback.canControl && duration != null;
+
+    return Row(
+      children: [
+        SizedBox(
+          width: 38,
+          child: Text(
+            _formatDuration(position),
+            textAlign: TextAlign.right,
+            style: const TextStyle(color: Colors.white54, fontSize: 9),
+          ),
+        ),
+        Expanded(
+          child: SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              overlayColor: lime.withValues(alpha: 0.16),
+              trackHeight: 3,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+            ),
+            child: Tooltip(
+              message: 'Seek playback position',
+              child: Slider(
+                key: const ValueKey('universal-spotify-progress'),
+                value: value / 1000,
+                min: 0,
+                max: maxSeconds,
+                label:
+                    '${_formatDuration(position)} / '
+                    '${_formatDuration(duration)}',
+                onChangeStart: canSeek
+                    ? (seconds) => setState(
+                        () => _spotifySeekPosition = Duration(
+                          milliseconds: (seconds * 1000).round(),
+                        ),
+                      )
+                    : null,
+                onChanged: canSeek
+                    ? (seconds) => setState(
+                        () => _spotifySeekPosition = Duration(
+                          milliseconds: (seconds * 1000).round(),
+                        ),
+                      )
+                    : null,
+                onChangeEnd: canSeek
+                    ? (seconds) async {
+                        await _spotifyPlayerBridge.onSeek?.call(
+                          (seconds * 1000).round(),
+                        );
+                        if (mounted) {
+                          setState(() => _spotifySeekPosition = null);
+                        }
+                      }
+                    : null,
+                activeColor: lime,
+                inactiveColor: Colors.white24,
+              ),
+            ),
+          ),
+        ),
+        SizedBox(
+          width: 38,
+          child: Text(
+            _formatDuration(duration),
+            style: const TextStyle(color: Colors.white54, fontSize: 9),
+          ),
+        ),
+      ],
     );
   }
 }

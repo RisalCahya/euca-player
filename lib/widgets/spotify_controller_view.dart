@@ -5,15 +5,23 @@ import 'package:flutter/material.dart';
 
 import '../design_system.dart';
 import '../services/spotify_service.dart';
+import 'spotify_player_bridge.dart';
 
 const Color _spotifyLime = EucaColors.cyan;
 
 enum _SpotifySection { nowPlaying, search, queue, recentlyPlayed }
 
 class SpotifyControllerView extends StatefulWidget {
-  const SpotifyControllerView({super.key, required this.service});
+  const SpotifyControllerView({
+    super.key,
+    required this.service,
+    this.isActive = true,
+    this.playerBridge,
+  });
 
   final SpotifyService service;
+  final bool isActive;
+  final SpotifyPlayerBridge? playerBridge;
 
   @override
   State<SpotifyControllerView> createState() => _SpotifyControllerViewState();
@@ -41,7 +49,6 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
   bool _isAppResumed = true;
   bool _devicesRefreshQueued = false;
   bool _playbackRefreshQueued = false;
-  int? _seekDraft;
   int? _volumeDraft;
   Duration? _nextPollDelay;
   int _lifecycleGeneration = 0;
@@ -71,7 +78,6 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
   List<SpotifyRecentlyPlayedTrack> _recentlyPlayed = const [];
   String? _recentlyPlayedError;
   bool _isRefreshingRecentlyPlayed = false;
-  bool _recentlyPlayedRefreshQueued = false;
   bool _recentlyPlayedLoaded = false;
   DateTime? _recentlyPlayedFetchedAt;
   int _recentlyPlayedGeneration = 0;
@@ -80,21 +86,103 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _attachPlayerBridge();
     unawaited(_restoreSession());
+  }
+
+  @override
+  void didUpdateWidget(covariant SpotifyControllerView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.playerBridge != widget.playerBridge) {
+      oldWidget.playerBridge?.clearCommands();
+      _attachPlayerBridge();
+    }
+    if (oldWidget.isActive == widget.isActive) {
+      return;
+    }
+    _lifecycleGeneration++;
+    if (!widget.isActive) {
+      _stopPageActivity();
+    } else if (_isAppResumed && _account != null) {
+      unawaited(_refreshDashboardOnResume());
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _pollTimer?.cancel();
-    _progressTimer?.cancel();
+    _stopPageActivity();
     _volumeDebounceTimer?.cancel();
     _searchDebounceTimer?.cancel();
     _searchController.dispose();
+    widget.playerBridge?.clearCommands();
     super.dispose();
   }
 
-  bool get _isPageActive => mounted && _isAppResumed;
+  bool get _isPageActive => mounted && widget.isActive && _isAppResumed;
+
+  void _stopPageActivity() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _progressTimer?.cancel();
+    _progressTimer = null;
+    _searchDebounceTimer?.cancel();
+    _searchDebounceTimer = null;
+    _queuedSearch = null;
+  }
+
+  void _attachPlayerBridge() {
+    final bridge = widget.playerBridge;
+    if (bridge == null) return;
+    bridge
+      ..onTogglePlayback = _universalTogglePlayback
+      ..onPrevious = _universalPrevious
+      ..onNext = _universalNext
+      ..onSeek = _universalSeek
+      ..onVolumeChanged = _queueVolume;
+  }
+
+  Future<void> _universalTogglePlayback() async {
+    if (!_controlsEnabled) return;
+    await _runCommand(
+      (deviceId) => _playback?.isPlaying == true
+          ? widget.service.pause(deviceId: deviceId)
+          : widget.service.play(deviceId: deviceId),
+    );
+  }
+
+  Future<void> _universalPrevious() async {
+    if (!_controlsEnabled) return;
+    await _runCommand(
+      (deviceId) => widget.service.skipToPrevious(deviceId: deviceId),
+    );
+  }
+
+  Future<void> _universalNext() async {
+    if (!_controlsEnabled) return;
+    await _runCommand(
+      (deviceId) => widget.service.skipToNext(deviceId: deviceId),
+    );
+  }
+
+  Future<void> _universalSeek(int positionMs) async {
+    if (!_controlsEnabled) return;
+    await _seek(positionMs);
+  }
+
+  void _publishPlayerState() {
+    widget.playerBridge?.publish(
+      SpotifyUniversalPlayback(
+        isConnected: _account != null,
+        isPremium: _account?.isPremium == true,
+        playback: _playback,
+        device: _targetDevice,
+        isBusy: _isRunningCommand || _isDisconnecting,
+        error: _visibleError,
+        volumePercentOverride: _volumeDraft,
+      ),
+    );
+  }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -134,13 +222,13 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
     }
     if (_selectedSection == _SpotifySection.queue && !_isRefreshingQueue) {
       await _refreshQueue();
-    } else if (_selectedSection == _SpotifySection.recentlyPlayed &&
-        (!_recentlyPlayedLoaded ||
-            _recentlyPlayedFetchedAt == null ||
-            DateTime.now().difference(_recentlyPlayedFetchedAt!) >=
-                const Duration(minutes: 1))) {
-      await _refreshRecentlyPlayed();
+    } else if (_selectedSection == _SpotifySection.recentlyPlayed ||
+        _selectedSection == _SpotifySection.nowPlaying) {
+      if (_needsRecentlyPlayedRefresh) {
+        await _refreshRecentlyPlayed();
+      }
     }
+    _publishPlayerState();
     _schedulePoll();
   }
 
@@ -165,6 +253,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
     } finally {
       if (mounted) {
         setState(() => _isLoadingSession = false);
+        _publishPlayerState();
       }
     }
   }
@@ -188,6 +277,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
     } finally {
       if (mounted) {
         setState(() => _isConnecting = false);
+        _publishPlayerState();
       }
     }
   }
@@ -224,7 +314,6 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
           _playback = null;
           _playbackDeviceId = null;
           _selectedDeviceId = null;
-          _seekDraft = null;
           _volumeDraft = null;
           _connectionError = null;
           _devicesError = null;
@@ -248,6 +337,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
     } finally {
       if (mounted) {
         setState(() => _isDisconnecting = false);
+        _publishPlayerState();
         _schedulePoll();
       }
     }
@@ -266,9 +356,15 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
         _devices = const [];
         _playback = null;
       });
+      if (_selectedSection == _SpotifySection.nowPlaying) {
+        await _refreshRecentlyPlayedIfNeeded();
+      }
       return;
     }
     await Future.wait([_refreshDevices(), _refreshPlayback()]);
+    if (_selectedSection == _SpotifySection.nowPlaying) {
+      await _refreshRecentlyPlayedIfNeeded();
+    }
   }
 
   Future<void> _refreshDevices() async {
@@ -324,6 +420,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
       _isRefreshingDevices = false;
       if (mounted) {
         setState(() {});
+        _publishPlayerState();
       }
       if (_devicesRefreshQueued && _isPageActive) {
         _devicesRefreshQueued = false;
@@ -364,7 +461,6 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
         if (playbackDeviceId != null) {
           _selectedDeviceId = playbackDeviceId;
         }
-        _seekDraft = null;
         _playbackError = null;
       });
       _updateProgressTicker();
@@ -389,6 +485,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
       _isRefreshingPlayback = false;
       if (mounted) {
         setState(() {});
+        _publishPlayerState();
       }
       if (_playbackRefreshQueued && _isPageActive) {
         _playbackRefreshQueued = false;
@@ -399,11 +496,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
 
   void _schedulePoll() {
     _pollTimer?.cancel();
-    if (!_isPageActive ||
-        _isDisconnecting ||
-        _account?.isPremium != true ||
-        (_selectedSection != _SpotifySection.nowPlaying &&
-            _selectedSection != _SpotifySection.queue)) {
+    if (!_isPageActive || _isDisconnecting || _account?.isPremium != true) {
       return;
     }
     _pollTimer = Timer(_nextPollDelay ?? _pollInterval, () async {
@@ -422,11 +515,11 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
   }
 
   void _updateProgressTicker() {
-    if (_playback?.isPlaying == true &&
-        _selectedSection == _SpotifySection.nowPlaying) {
+    if (_playback?.isPlaying == true && _isPageActive) {
       _progressTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
         if (mounted) {
           setState(() {});
+          _publishPlayerState();
         }
       });
     } else {
@@ -528,20 +621,20 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
       !_isDisconnecting &&
       !_isRunningCommand;
 
-  int get _progressMs {
-    final playback = _playback;
-    final track = playback?.track;
-    if (_seekDraft != null) {
-      return _seekDraft!;
+  SpotifyDevice? get _activeDevice =>
+      _devices.where((device) => device.isActive).firstOrNull ??
+      _playback?.device;
+
+  bool get _needsRecentlyPlayedRefresh =>
+      !_recentlyPlayedLoaded ||
+      _recentlyPlayedFetchedAt == null ||
+      DateTime.now().difference(_recentlyPlayedFetchedAt!) >=
+          const Duration(minutes: 1);
+
+  Future<void> _refreshRecentlyPlayedIfNeeded() async {
+    if (_needsRecentlyPlayedRefresh && !_isRefreshingRecentlyPlayed) {
+      await _refreshRecentlyPlayed();
     }
-    if (playback == null || track == null) {
-      return 0;
-    }
-    final current = playback.isPlaying
-        ? playback.progressMs +
-              DateTime.now().difference(playback.fetchedAt).inMilliseconds
-        : playback.progressMs;
-    return current.clamp(0, track.durationMs);
   }
 
   String? _trackKey(SpotifyTrack? track) {
@@ -564,6 +657,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
       _isRunningCommand = true;
       _controlError = null;
     });
+    _publishPlayerState();
     try {
       await widget.service.transferPlayback(
         id,
@@ -572,6 +666,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
       if (!mounted) {
         return;
       }
+      widget.playerBridge?.activateSource();
       setState(() {
         _selectedDeviceId = id;
         _playbackDeviceId = id;
@@ -583,6 +678,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
     } finally {
       if (mounted) {
         setState(() => _isRunningCommand = false);
+        _publishPlayerState();
         _schedulePoll();
       }
     }
@@ -600,11 +696,13 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
       _isRunningCommand = true;
       _controlError = null;
     });
+    _publishPlayerState();
     try {
       await command(_targetDevice?.id);
       if (!mounted) {
         return;
       }
+      widget.playerBridge?.activateSource();
       _clearError('control');
       await _refreshPlayback();
       if (refreshDevices) {
@@ -615,26 +713,25 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
     } finally {
       if (mounted) {
         setState(() => _isRunningCommand = false);
+        _publishPlayerState();
         _schedulePoll();
       }
     }
   }
 
   Future<void> _seek(int positionMs) async {
-    setState(() => _seekDraft = positionMs);
     await _runCommand(
       (deviceId) => widget.service.seekTo(positionMs, deviceId: deviceId),
     );
-    if (mounted) {
-      setState(() => _seekDraft = null);
-    }
   }
 
   void _queueVolume(int volume) {
+    widget.playerBridge?.activateSource();
     setState(() {
       _volumeDraft = volume;
       _pendingVolume = volume;
     });
+    _publishPlayerState();
     _volumeDebounceTimer?.cancel();
     _volumeDebounceTimer = Timer(_volumeDebounceDelay, () {
       _volumeDebounceTimer = null;
@@ -668,6 +765,9 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
           _volumeDraft == volume) {
         setState(() => _volumeDraft = null);
       }
+      if (mounted) {
+        _publishPlayerState();
+      }
     } on SpotifyServiceException catch (error) {
       if (mounted) {
         _showError(error, source: 'control');
@@ -679,18 +779,13 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
       }
     } finally {
       _isSendingVolume = false;
+      if (mounted) {
+        _publishPlayerState();
+      }
       if (mounted && _pendingVolume != null && _volumeDebounceTimer == null) {
         unawaited(_sendPendingVolume());
       }
     }
-  }
-
-  String _formatTime(int milliseconds) {
-    final totalSeconds = milliseconds ~/ 1000;
-    final minutes = totalSeconds ~/ 60;
-    final seconds = totalSeconds % 60;
-    return '${minutes.toString().padLeft(2, '0')}:'
-        '${seconds.toString().padLeft(2, '0')}';
   }
 
   void _selectSection(_SpotifySection section) {
@@ -712,6 +807,9 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
         unawaited(_refreshDevices());
         _schedulePoll();
       }
+      if (_isPageActive) {
+        unawaited(_refreshRecentlyPlayedIfNeeded());
+      }
     } else if (section == _SpotifySection.queue) {
       _pollTimer?.cancel();
       _pollTimer = null;
@@ -728,12 +826,8 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
       _pollTimer = null;
       _progressTimer?.cancel();
       _progressTimer = null;
-      if (section == _SpotifySection.recentlyPlayed &&
-          (!_recentlyPlayedLoaded ||
-              _recentlyPlayedFetchedAt == null ||
-              DateTime.now().difference(_recentlyPlayedFetchedAt!) >=
-                  const Duration(minutes: 1))) {
-        unawaited(_refreshRecentlyPlayed());
+      if (section == _SpotifySection.recentlyPlayed) {
+        unawaited(_refreshRecentlyPlayedIfNeeded());
       }
     }
   }
@@ -862,10 +956,8 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
       return;
     }
     if (_isRefreshingRecentlyPlayed) {
-      _recentlyPlayedRefreshQueued = true;
       return;
     }
-    _recentlyPlayedRefreshQueued = false;
     _isRefreshingRecentlyPlayed = true;
     final generation = _recentlyPlayedGeneration;
     setState(() => _recentlyPlayedError = null);
@@ -896,12 +988,6 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
       _isRefreshingRecentlyPlayed = false;
       if (mounted) {
         setState(() {});
-      }
-      if (_recentlyPlayedRefreshQueued &&
-          _isPageActive &&
-          _selectedSection == _SpotifySection.recentlyPlayed) {
-        _recentlyPlayedRefreshQueued = false;
-        unawaited(_refreshRecentlyPlayed());
       }
     }
   }
@@ -975,6 +1061,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
       if (!mounted) {
         return;
       }
+      widget.playerBridge?.activateSource();
       _clearError('control');
       await _refreshPlayback();
       if (_selectedSection == _SpotifySection.queue) {
@@ -1013,6 +1100,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
 
   Widget _buildConnectionHeader() {
     final account = _account;
+    final activeDevice = _activeDevice;
     final status = _isLoadingSession
         ? 'Checking Spotify connection...'
         : account == null
@@ -1020,7 +1108,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
         : 'Connected to Spotify';
     return LayoutBuilder(
       builder: (context, constraints) {
-        final compact = constraints.maxWidth < 500;
+        final compact = constraints.maxWidth < 540;
         final connectEnabled =
             widget.service.isConfigured && !_isLoadingSession && !_isConnecting;
         final connectIcon = _isConnecting
@@ -1033,73 +1121,123 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
                 ),
               )
             : const Icon(Icons.login_rounded, size: 18);
-        return Row(
-          children: [
-            Icon(
-              Icons.headphones_rounded,
-              color: _spotifyLime,
-              size: compact ? 24 : 28,
-            ),
-            SizedBox(width: compact ? 8 : 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Spotify Controller',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: compact ? 16 : 20,
-                      fontWeight: FontWeight.bold,
-                    ),
+        return _glassCard(
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 12 : 18,
+            vertical: compact ? 10 : 14,
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: compact ? 38 : 44,
+                height: compact ? 38 : 44,
+                decoration: BoxDecoration(
+                  color: _spotifyLime.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(13),
+                  border: Border.all(
+                    color: _spotifyLime.withValues(alpha: 0.24),
                   ),
-                  Text(
-                    status,
-                    key: const ValueKey('spotify-connection-status'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: Colors.white60,
-                      fontSize: compact ? 10 : 12,
-                    ),
-                  ),
-                ],
+                ),
+                child: Icon(
+                  Icons.headphones_rounded,
+                  color: _spotifyLime,
+                  size: compact ? 22 : 25,
+                ),
               ),
-            ),
-            if (account == null)
-              compact
-                  ? IconButton(
-                      key: const ValueKey('spotify-connect'),
-                      tooltip: 'Connect Spotify',
-                      onPressed: connectEnabled ? _connect : null,
-                      icon: connectIcon,
-                    )
-                  : FilledButton.icon(
-                      key: const ValueKey('spotify-connect'),
-                      onPressed: connectEnabled ? _connect : null,
-                      icon: connectIcon,
-                      label: const Text('Connect Spotify'),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: _spotifyLime,
-                        foregroundColor: Colors.black,
+              SizedBox(width: compact ? 9 : 13),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Spotify Hub',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: compact ? 16 : 20,
+                        fontWeight: FontWeight.bold,
                       ),
-                    )
-            else
-              compact
-                  ? IconButton(
-                      key: const ValueKey('spotify-disconnect'),
-                      tooltip: 'Disconnect Spotify',
-                      onPressed: _isDisconnecting ? null : _disconnect,
-                      icon: const Icon(Icons.logout_rounded, size: 18),
-                    )
-                  : OutlinedButton.icon(
-                      key: const ValueKey('spotify-disconnect'),
-                      onPressed: _isDisconnecting ? null : _disconnect,
-                      icon: const Icon(Icons.logout_rounded, size: 18),
-                      label: const Text('Disconnect'),
                     ),
-          ],
+                    const SizedBox(height: 3),
+                    Row(
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            color: account == null
+                                ? Colors.white38
+                                : _spotifyLime,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            status,
+                            key: const ValueKey('spotify-connection-status'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: Colors.white70,
+                              fontSize: compact ? 10 : 11,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (account != null) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        '${account.displayName}  ·  '
+                        '${activeDevice?.name ?? 'No active device'}',
+                        key: const ValueKey('spotify-header-account-device'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white54,
+                          fontSize: 10,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (account == null)
+                compact
+                    ? IconButton(
+                        key: const ValueKey('spotify-connect'),
+                        tooltip: 'Connect Spotify',
+                        onPressed: connectEnabled ? _connect : null,
+                        icon: connectIcon,
+                      )
+                    : FilledButton.icon(
+                        key: const ValueKey('spotify-connect'),
+                        onPressed: connectEnabled ? _connect : null,
+                        icon: connectIcon,
+                        label: const Text('Connect Spotify'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: _spotifyLime,
+                          foregroundColor: Colors.black,
+                        ),
+                      )
+              else
+                compact
+                    ? IconButton(
+                        key: const ValueKey('spotify-disconnect'),
+                        tooltip: 'Disconnect Spotify',
+                        onPressed: _isDisconnecting ? null : _disconnect,
+                        icon: const Icon(Icons.logout_rounded, size: 18),
+                      )
+                    : OutlinedButton.icon(
+                        key: const ValueKey('spotify-disconnect'),
+                        onPressed: _isDisconnecting ? null : _disconnect,
+                        icon: const Icon(Icons.logout_rounded, size: 18),
+                        label: const Text('Disconnect'),
+                      ),
+            ],
+          ),
         );
       },
     );
@@ -1108,15 +1246,11 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
   Widget _buildNowPlaying() {
     final playback = _playback;
     final track = playback?.track;
-    final duration = track?.durationMs ?? 0;
-    final activeDevice = _devices
-        .where((device) => device.isActive)
-        .firstOrNull;
-    final deviceName = activeDevice?.name ?? playback?.device?.name;
+    final deviceName = _activeDevice?.name;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final compact = constraints.maxWidth < 600;
-        final artworkSize = compact ? 152.0 : 220.0;
+        final compact = constraints.maxWidth < 560;
+        final artworkSize = compact ? 116.0 : 164.0;
         final artwork = _buildArtwork(
           track?.artworkUrl,
           artworkSize,
@@ -1129,30 +1263,69 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
           centered: compact,
         );
         return _glassCard(
+          padding: EdgeInsets.all(compact ? 14 : 20),
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(
                 children: [
-                  const Expanded(
-                    child: Text(
-                      'Now Playing',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                      ),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'NOW PLAYING',
+                          key: const ValueKey('spotify-now-playing-status'),
+                          style: TextStyle(
+                            color: _spotifyLime,
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 1.15,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          track == null
+                              ? 'Your Spotify session'
+                              : playback?.isPlaying == true
+                              ? 'Playing on ${deviceName ?? 'Spotify Connect'}'
+                              : 'Paused · ${deviceName ?? 'Spotify Connect'}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white60,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                  if (!compact && deviceName != null)
-                    Flexible(
+                  if (track != null)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: playback?.isPlaying == true
+                            ? _spotifyLime.withValues(alpha: 0.12)
+                            : Colors.white.withValues(alpha: 0.06),
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(
+                          color: playback?.isPlaying == true
+                              ? _spotifyLime.withValues(alpha: 0.3)
+                              : Colors.white.withValues(alpha: 0.1),
+                        ),
+                      ),
                       child: Text(
-                        'Playing on $deviceName',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.end,
-                        style: const TextStyle(
-                          color: Colors.white60,
-                          fontSize: 11,
+                        playback?.isPlaying == true ? 'PLAYING' : 'PAUSED',
+                        style: TextStyle(
+                          color: playback?.isPlaying == true
+                              ? _spotifyLime
+                              : Colors.white60,
+                          fontSize: 9,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.5,
                         ),
                       ),
                     ),
@@ -1173,70 +1346,17 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
                   ),
                 ],
               ),
-              if (compact && deviceName != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 2),
-                  child: Text(
-                    'Connected to $deviceName',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white60, fontSize: 11),
-                  ),
-                ),
-              SizedBox(height: compact ? 12 : 18),
+              SizedBox(height: compact ? 14 : 20),
               if (compact)
                 Column(children: [artwork, const SizedBox(height: 14), details])
               else
                 Row(
                   children: [
                     artwork,
-                    const SizedBox(width: 22),
+                    const SizedBox(width: 20),
                     Expanded(child: details),
                   ],
                 ),
-              const SizedBox(height: 14),
-              if (track == null || duration <= 0)
-                const Text(
-                  'No track progress available',
-                  style: TextStyle(color: Colors.white38, fontSize: 11),
-                )
-              else ...[
-                Slider(
-                  key: const ValueKey('spotify-seek'),
-                  value: _progressMs.toDouble().clamp(0, duration.toDouble()),
-                  max: duration.toDouble(),
-                  activeColor: _spotifyLime,
-                  inactiveColor: Colors.white24,
-                  onChanged: _controlsEnabled
-                      ? (value) => setState(() => _seekDraft = value.round())
-                      : null,
-                  onChangeEnd: _controlsEnabled
-                      ? (value) => unawaited(_seek(value.round()))
-                      : null,
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        _formatTime(_progressMs),
-                        style: const TextStyle(
-                          color: Colors.white54,
-                          fontSize: 10,
-                        ),
-                      ),
-                      Text(
-                        _formatTime(duration),
-                        style: const TextStyle(
-                          color: Colors.white54,
-                          fontSize: 10,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
             ],
           ),
         );
@@ -1296,6 +1416,7 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
             deviceName == null
                 ? 'Start Spotify on a device, then refresh.'
                 : 'Spotify is connected to $deviceName.',
+            key: const ValueKey('spotify-playing-device'),
             textAlign: centered ? TextAlign.center : TextAlign.start,
             style: const TextStyle(color: Colors.white54, fontSize: 12),
           ),
@@ -1328,6 +1449,17 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
           overflow: TextOverflow.ellipsis,
           textAlign: centered ? TextAlign.center : TextAlign.start,
           style: const TextStyle(color: Colors.white54, fontSize: 11),
+        ),
+        const SizedBox(height: 7),
+        Text(
+          deviceName == null
+              ? 'Spotify Connect device unavailable'
+              : 'Playing on $deviceName',
+          key: const ValueKey('spotify-playing-device'),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          textAlign: centered ? TextAlign.center : TextAlign.start,
+          style: const TextStyle(color: Colors.white54, fontSize: 10),
         ),
         const SizedBox(height: 7),
         Text(
@@ -1395,7 +1527,9 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
         children: [
           _buildNowPlaying(),
           const SizedBox(height: 12),
-          _buildControls(),
+          _buildQuickAccess(),
+          const SizedBox(height: 12),
+          _buildHubRecentlyPlayed(),
           const SizedBox(height: 12),
           _buildDevices(),
         ],
@@ -1404,6 +1538,194 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
       _SpotifySection.queue => _buildQueueSection(),
       _SpotifySection.recentlyPlayed => _buildRecentlyPlayedSection(),
     };
+  }
+
+  Widget _buildQuickAccess() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Padding(
+          padding: EdgeInsets.only(left: 2, bottom: 8),
+          child: Text(
+            'Quick Access',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+          ),
+        ),
+        Row(
+          children: [
+            Expanded(
+              child: _buildQuickAccessCard(
+                key: const ValueKey('spotify-quick-search'),
+                icon: Icons.search_rounded,
+                title: 'Search',
+                detail: 'Find tracks, artists, albums',
+                accent: EucaColors.cyan,
+                onTap: () => _selectSection(_SpotifySection.search),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _buildQuickAccessCard(
+                key: const ValueKey('spotify-quick-queue'),
+                icon: Icons.queue_music_rounded,
+                title: 'Queue',
+                detail: 'See what plays next',
+                accent: EucaColors.violet,
+                onTap: () => _selectSection(_SpotifySection.queue),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildQuickAccessCard({
+    required Key key,
+    required IconData icon,
+    required String title,
+    required String detail,
+    required Color accent,
+    required VoidCallback onTap,
+  }) {
+    return AuroraSurface(
+      key: key,
+      radius: EucaRadii.medium,
+      padding: EdgeInsets.zero,
+      color: EucaColors.surface,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(EucaRadii.medium),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 13),
+          child: Row(
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: 0.13),
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                child: Icon(icon, color: accent, size: 20),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      detail,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white54,
+                        fontSize: 9,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 4),
+              Icon(Icons.chevron_right_rounded, color: accent, size: 18),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHubRecentlyPlayed() {
+    final recentTracks = _recentlyPlayed.take(4).toList(growable: false);
+    return _glassCard(
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'Recently Played',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                ),
+              ),
+              TextButton(
+                key: const ValueKey('spotify-hub-recent-view-all'),
+                onPressed: () => _selectSection(_SpotifySection.recentlyPlayed),
+                child: const Text('View all'),
+              ),
+              IconButton(
+                key: const ValueKey('spotify-hub-recent-refresh'),
+                tooltip: 'Refresh recently played',
+                onPressed: _isRefreshingRecentlyPlayed
+                    ? null
+                    : () => unawaited(_refreshRecentlyPlayed()),
+                icon: _isRefreshingRecentlyPlayed
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: _spotifyLime,
+                        ),
+                      )
+                    : const Icon(Icons.refresh_rounded, size: 18),
+              ),
+            ],
+          ),
+          if (_recentlyPlayedError != null && recentTracks.isEmpty)
+            _buildFeatureMessage(
+              _recentlyPlayedError!,
+              key: const ValueKey('spotify-hub-recent-error'),
+              isError: true,
+              onRetry: () => unawaited(_refreshRecentlyPlayed()),
+            )
+          else if (_isRefreshingRecentlyPlayed && !_recentlyPlayedLoaded)
+            _buildFeatureMessage(
+              'Loading recently played tracks...',
+              key: const ValueKey('spotify-hub-recent-loading'),
+              isLoading: true,
+            )
+          else if (recentTracks.isEmpty)
+            _buildFeatureMessage(
+              _recentlyPlayedError ?? 'No Spotify listening history yet.',
+              key: const ValueKey('spotify-hub-recent-empty'),
+              isError: _recentlyPlayedError != null,
+              onRetry: _recentlyPlayedError == null
+                  ? null
+                  : () => unawaited(_refreshRecentlyPlayed()),
+            )
+          else ...[
+            if (_recentlyPlayedError != null)
+              _buildFeatureMessage(
+                _recentlyPlayedError!,
+                key: const ValueKey('spotify-hub-recent-stale-error'),
+                isError: true,
+              ),
+            for (var index = 0; index < recentTracks.length; index++)
+              _buildSpotifyTrackTile(
+                recentTracks[index].track,
+                key: ValueKey(
+                  'spotify-hub-recent-track-'
+                  '${recentTracks[index].track.uri ?? index}',
+                ),
+                detail: _formatPlayedAt(recentTracks[index].playedAt),
+              ),
+          ],
+        ],
+      ),
+    );
   }
 
   Widget _buildSearchSection() {
@@ -1856,124 +2178,41 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
     );
   }
 
-  Widget _buildControls() {
-    final targetDevice = _targetDevice;
-    final volume = _volumeDraft ?? targetDevice?.volumePercent;
-    return _glassCard(
-      child: Column(
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              IconButton(
-                key: const ValueKey('spotify-previous'),
-                tooltip: 'Previous',
-                onPressed: _controlsEnabled
-                    ? () => unawaited(
-                        _runCommand(
-                          (id) => widget.service.skipToPrevious(deviceId: id),
-                        ),
-                      )
-                    : null,
-                icon: const Icon(Icons.skip_previous_rounded, size: 30),
-              ),
-              const SizedBox(width: 18),
-              FilledButton(
-                key: ValueKey(
-                  _playback?.isPlaying == true
-                      ? 'spotify-pause'
-                      : 'spotify-play',
-                ),
-                onPressed: _controlsEnabled
-                    ? () => unawaited(
-                        _runCommand(
-                          (id) => _playback?.isPlaying == true
-                              ? widget.service.pause(deviceId: id)
-                              : widget.service.play(deviceId: id),
-                        ),
-                      )
-                    : null,
-                style: FilledButton.styleFrom(
-                  backgroundColor: _spotifyLime,
-                  foregroundColor: Colors.black,
-                  shape: const CircleBorder(),
-                  padding: const EdgeInsets.all(14),
-                ),
-                child: Icon(
-                  _playback?.isPlaying == true
-                      ? Icons.pause_rounded
-                      : Icons.play_arrow_rounded,
-                  size: 27,
-                ),
-              ),
-              const SizedBox(width: 18),
-              IconButton(
-                key: const ValueKey('spotify-next'),
-                tooltip: 'Next',
-                onPressed: _controlsEnabled
-                    ? () => unawaited(
-                        _runCommand(
-                          (id) => widget.service.skipToNext(deviceId: id),
-                        ),
-                      )
-                    : null,
-                icon: const Icon(Icons.skip_next_rounded, size: 30),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              const Icon(Icons.volume_down_rounded, color: Colors.white54),
-              Expanded(
-                child: Slider(
-                  key: const ValueKey('spotify-volume'),
-                  value: (volume ?? 50).toDouble().clamp(0, 100),
-                  max: 100,
-                  activeColor: _spotifyLime,
-                  inactiveColor: Colors.white24,
-                  onChanged: _controlsEnabled && volume != null
-                      ? (value) => _queueVolume(value.round())
-                      : null,
-                  onChangeEnd: _controlsEnabled && volume != null
-                      ? (value) => _queueVolume(value.round())
-                      : null,
-                ),
-              ),
-              const Icon(Icons.volume_up_rounded, color: Colors.white54),
-              const SizedBox(width: 8),
-              Text(
-                volume == null ? '--' : '$volume%',
-                style: const TextStyle(color: Colors.white60, fontSize: 11),
-              ),
-            ],
-          ),
-          if (targetDevice?.isRestricted == true)
-            const Text(
-              'This Spotify device does not allow remote control.',
-              style: TextStyle(color: Colors.white54, fontSize: 11),
-            )
-          else if (targetDevice?.volumePercent == null)
-            const Text(
-              'Volume control is unavailable for this device.',
-              style: TextStyle(color: Colors.white54, fontSize: 11),
-            ),
-        ],
-      ),
-    );
-  }
-
   Widget _buildDevices() {
+    final activeDevice = _activeDevice;
     return _glassCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              const Expanded(
-                child: Text(
-                  'Spotify Connect devices',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Spotify Connect devices',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      activeDevice == null
+                          ? 'Choose a device to start Spotify playback'
+                          : 'Active device · ${activeDevice.name}',
+                      key: const ValueKey('spotify-active-device-summary'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: activeDevice == null
+                            ? Colors.white54
+                            : _spotifyLime,
+                        fontSize: 10,
+                      ),
+                    ),
+                  ],
                 ),
               ),
               IconButton(
@@ -2041,18 +2280,19 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
 
   Widget _buildDeviceTile(SpotifyDevice device) {
     final isSelected = device.id != null && device.id == _selectedDeviceId;
+    final isHighlighted = isSelected || device.isActive;
     final canTransfer =
         device.id != null && !device.isActive && !device.isRestricted;
     return Container(
       margin: const EdgeInsets.only(top: 6),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
       decoration: BoxDecoration(
-        color: isSelected
+        color: isHighlighted
             ? _spotifyLime.withValues(alpha: 0.08)
             : Colors.white.withValues(alpha: 0.025),
         borderRadius: BorderRadius.circular(12),
         border: Border.all(
-          color: isSelected
+          color: isHighlighted
               ? _spotifyLime.withValues(alpha: 0.35)
               : Colors.white.withValues(alpha: 0.05),
         ),
@@ -2083,17 +2323,34 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
               ],
             ),
           ),
-          if (device.isActive)
-            const Padding(
-              padding: EdgeInsets.only(right: 10),
-              child: Text(
-                'Active',
-                style: TextStyle(color: _spotifyLime, fontSize: 10),
+          if (device.isActive || isSelected)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (device.isActive)
+                    _deviceBadge(
+                      'ACTIVE',
+                      const Color(0xFF65E6D2),
+                      key: ValueKey('spotify-device-${device.id}-active'),
+                    ),
+                  if (isSelected)
+                    Padding(
+                      padding: EdgeInsets.only(top: device.isActive ? 3 : 0),
+                      child: _deviceBadge(
+                        'SELECTED',
+                        const Color(0xFFB7A8FF),
+                        key: ValueKey('spotify-device-${device.id}-selected'),
+                      ),
+                    ),
+                ],
               ),
             ),
           if (device.isRestricted)
             const Padding(
-              padding: EdgeInsets.only(right: 10),
+              padding: EdgeInsets.only(right: 6),
               child: Text(
                 'Restricted',
                 style: TextStyle(color: Colors.white54, fontSize: 10),
@@ -2106,16 +2363,29 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
                   ? null
                   : () => unawaited(_transferTo(device)),
               child: const Text('Transfer'),
-            )
-          else if (isSelected)
-            const Padding(
-              padding: EdgeInsets.only(right: 8),
-              child: Text(
-                'Selected',
-                style: TextStyle(color: Colors.white54, fontSize: 10),
-              ),
             ),
         ],
+      ),
+    );
+  }
+
+  Widget _deviceBadge(String label, Color color, {required Key key}) {
+    return Container(
+      key: key,
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.11),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: color.withValues(alpha: 0.25)),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: color,
+          fontSize: 8,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0.4,
+        ),
       ),
     );
   }
@@ -2145,18 +2415,6 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
       child: Column(
         children: [
           _buildConnectionHeader(),
-          if (account != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  account.displayName,
-                  key: const ValueKey('spotify-account-name'),
-                  style: const TextStyle(color: Colors.white54, fontSize: 11),
-                ),
-              ),
-            ),
           if (_visibleError != null)
             Container(
               key: const ValueKey('spotify-connection-error'),
