@@ -55,6 +55,12 @@ class Win32Window {
   // Return a RECT representing the bounds of the current client area.
   RECT GetClientArea();
 
+  bool IsDynamicMode() const;
+  bool SetDynamicMode(bool enabled);
+  bool SetWindowSize(double logical_width, double logical_height);
+  bool StartWindowDrag();
+  bool SaveWindowState();
+
  protected:
   // Processes and route salient window messages for mouse handling,
   // size change and DPI. Delegates handling of these to member overloads that
@@ -89,8 +95,23 @@ class Win32Window {
 
   // Update the window frame's theme to match the system theme.
   static void UpdateTheme(HWND const window);
+  void RestoreWindowState();
+  void ApplyDynamicWindowStyle(bool enabled);
+  void ApplyDynamicWindowComposition();
+  RECT DynamicWindowBounds() const;
+  RECT ClampToMonitor(RECT bounds) const;
+  int ScaleForWindow(double logical_value) const;
 
   bool quit_on_close_ = false;
+  bool dynamic_mode_ = false;
+  bool in_move_loop_ = false;
+  bool has_pending_size_ = false;
+  double pending_width_ = 0;
+  double pending_height_ = 0;
+  bool has_normal_bounds_ = false;
+  RECT normal_bounds_{};
+  DWORD normal_style_ = WS_OVERLAPPEDWINDOW;
+  DWORD normal_extended_style_ = 0;
 
   // window handle for top level window.
   HWND window_handle_ = nullptr;

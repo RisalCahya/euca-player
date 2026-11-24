@@ -6,6 +6,7 @@
 // tree, read text, and verify that the values of widget properties are correct.
 
 import 'dart:async';
+import 'dart:ui' show PointerDeviceKind;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -14,12 +15,14 @@ import 'package:euca_player/main.dart';
 import 'package:euca_player/models/music_playlist.dart';
 import 'package:euca_player/models/track.dart';
 import 'package:euca_player/services/favorite_service.dart';
+import 'package:euca_player/services/dynamic_window_manager.dart';
 import 'package:euca_player/services/local_music_service.dart';
 import 'package:euca_player/services/playlist_service.dart';
 import 'package:euca_player/services/recently_played_service.dart';
 import 'package:euca_player/services/settings_service.dart';
 import 'package:euca_player/services/spotify_service.dart';
 import 'package:euca_player/widgets/albums_view.dart';
+import 'package:euca_player/widgets/dynamic_mode_view.dart';
 import 'package:euca_player/widgets/music_library_view.dart';
 import 'package:euca_player/widgets/playlist_name_dialog.dart';
 import 'package:euca_player/widgets/playlist_view.dart';
@@ -83,6 +86,33 @@ class _MemorySettingsService extends SettingsService {
   }
 }
 
+class _MemoryDynamicWindowManager implements DynamicWindowManager {
+  bool dynamicMode = false;
+  final List<Size> sizes = [];
+  int dragStarts = 0;
+
+  @override
+  bool get isSupported => true;
+
+  @override
+  Future<bool> getIsDynamic() async => dynamicMode;
+
+  @override
+  Future<void> setDynamic(bool enabled) async {
+    dynamicMode = enabled;
+  }
+
+  @override
+  Future<void> setSize(double width, double height) async {
+    sizes.add(Size(width, height));
+  }
+
+  @override
+  Future<void> startDrag() async {
+    dragStarts++;
+  }
+}
+
 class _DeferredPlaylistService extends PlaylistService {
   final Completer<List<MusicPlaylist>> loadCompleter =
       Completer<List<MusicPlaylist>>();
@@ -122,6 +152,7 @@ class _MemorySpotifyService extends SpotifyService {
   int nextRequests = 0;
   int previousRequests = 0;
   int transferRequests = 0;
+  int playRequests = 0;
   int pauseRequests = 0;
   int deviceRequests = 0;
   int playbackRequests = 0;
@@ -134,7 +165,16 @@ class _MemorySpotifyService extends SpotifyService {
   int trackPlayRequests = 0;
   int deviceVolume = 35;
   bool playbackIsPlaying = true;
+  int playbackProgressMs = 30000;
   String playbackDeviceId = 'active-device';
+  SpotifyTrack playbackTrack = const SpotifyTrack(
+    name: 'Test Track',
+    artists: ['EUCA Artist'],
+    albumName: 'Test Album',
+    artworkUrl: null,
+    durationMs: 180000,
+    uri: 'spotify:track:now-playing',
+  );
   String? lastPauseDeviceId;
   String? lastPlayDeviceId;
   final List<String> searchQueries = [];
@@ -207,22 +247,15 @@ class _MemorySpotifyService extends SpotifyService {
     String deviceId = 'active-device',
   }) => SpotifyPlaybackState(
     isPlaying: isPlaying,
-    progressMs: 30000,
-    track: const SpotifyTrack(
-      name: 'Test Track',
-      artists: ['EUCA Artist'],
-      albumName: 'Test Album',
-      artworkUrl: null,
-      durationMs: 180000,
-      uri: 'spotify:track:now-playing',
-    ),
+    progressMs: playbackProgressMs,
+    track: playbackTrack,
     device: SpotifyDevice(
       id: deviceId,
       name: deviceId == 'active-device' ? 'Living Room' : 'Desktop',
       type: deviceId == 'active-device' ? 'Speaker' : 'Computer',
       isActive: true,
       isRestricted: false,
-      volumePercent: deviceId == 'active-device' ? 35 : 55,
+      volumePercent: deviceId == 'active-device' ? deviceVolume : 55,
     ),
     fetchedAt: DateTime.now(),
   );
@@ -240,6 +273,13 @@ class _MemorySpotifyService extends SpotifyService {
   @override
   Future<void> disconnect() async {
     account = null;
+  }
+
+  @override
+  Future<void> play({String? deviceId}) async {
+    playRequests++;
+    lastPlayDeviceId = deviceId;
+    playbackIsPlaying = true;
   }
 
   @override
@@ -355,6 +395,8 @@ Future<void> _pumpSpotifyHome(
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   testWidgets('shows the listening dashboard and an idle player', (
     WidgetTester tester,
   ) async {
@@ -431,6 +473,446 @@ void main() {
         );
       }
     }
+  });
+
+  testWidgets('Dynamic Mode keeps the Spotify page and routes playback', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final windowManager = _MemoryDynamicWindowManager();
+    final spotifyService = _MemorySpotifyService()
+      ..account = const SpotifyAccount(
+        id: 'spotify-user',
+        displayName: 'Spotify User',
+        isPremium: true,
+      );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: EucaHome(
+          playlistService: _MemoryPlaylistService(),
+          favoriteService: _MemoryFavoriteService(),
+          recentlyPlayedService: _MemoryRecentlyPlayedService(),
+          settingsService: _MemorySettingsService(),
+          spotifyService: spotifyService,
+          dynamicWindowManager: windowManager,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('navigation-Spotify')));
+    await tester.pumpAndSettle();
+    expect(find.text('Connected to Spotify'), findsOneWidget);
+    expect(spotifyService.playbackRequests, greaterThan(0));
+    expect(find.text('Test Track'), findsWidgets);
+
+    await tester.tap(find.byKey(const ValueKey('dynamic-mode-entry')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.byKey(const ValueKey('dynamic-mode-pill')), findsOneWidget);
+    expect(find.text('Test Track'), findsOneWidget);
+    expect(
+      tester.getSize(find.byKey(const ValueKey('dynamic-mode-pill'))),
+      const Size(230, 56),
+    );
+    expect(
+      find.byKey(const ValueKey('dynamic-audio-indicator')),
+      findsOneWidget,
+    );
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    final pillCenter = tester.getCenter(
+      find.byKey(const ValueKey('dynamic-mode-pill')),
+    );
+    await mouse.addPointer(location: Offset.zero);
+    await mouse.moveTo(pillCenter);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.byKey(const ValueKey('dynamic-previous')), findsOneWidget);
+    expect(find.byKey(const ValueKey('dynamic-play-pause')), findsOneWidget);
+    expect(find.byKey(const ValueKey('dynamic-next')), findsOneWidget);
+    expect(find.textContaining('SPOTIFY CONNECT'), findsOneWidget);
+    expect(
+      tester.getSize(find.byKey(const ValueKey('dynamic-mode-pill'))),
+      const Size(330, 86),
+    );
+    expect(
+      find.byKey(const ValueKey('universal-spotify-progress')),
+      findsOneWidget,
+    );
+    expect(windowManager.sizes, isNotEmpty);
+
+    await tester.tap(find.byKey(const ValueKey('dynamic-play-pause')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(spotifyService.pauseRequests, 1);
+    await tester.tap(find.byKey(const ValueKey('dynamic-next')));
+    await tester.pump();
+    expect(spotifyService.nextRequests, 1);
+    await tester.tap(find.byKey(const ValueKey('dynamic-previous')));
+    await tester.pump();
+    expect(spotifyService.previousRequests, 1);
+
+    final playButton = tester.getCenter(
+      find.byKey(const ValueKey('dynamic-play-pause')),
+    );
+    await mouse.moveTo(playButton);
+    await mouse.down(playButton);
+    await mouse.up();
+    expect(windowManager.dragStarts, 0);
+
+    final dragArea = tester.getCenter(
+      find.byKey(const ValueKey('dynamic-drag-area')),
+    );
+    await mouse.moveTo(dragArea);
+    await mouse.down(dragArea);
+    await mouse.moveBy(const Offset(24, 16));
+    await mouse.up();
+    await tester.pump();
+    expect(windowManager.dragStarts, 1);
+
+    await mouse.moveTo(const Offset(1200, 750));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.byKey(const ValueKey('dynamic-previous')), findsNothing);
+    expect(
+      tester.getSize(find.byKey(const ValueKey('dynamic-mode-pill'))),
+      const Size(230, 56),
+    );
+    await mouse.moveTo(pillCenter);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    await tester.tap(find.byTooltip('Return to Normal Mode'));
+    await tester.pumpAndSettle();
+    expect(windowManager.dynamicMode, isFalse);
+    expect(find.byKey(const ValueKey('dynamic-mode-pill')), findsNothing);
+    expect(find.text('Connected to Spotify'), findsOneWidget);
+    expect(find.byKey(const ValueKey('navigation-Spotify')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Dynamic Mode stays synchronized with active Spotify playback', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final windowManager = _MemoryDynamicWindowManager();
+    final spotifyService = _MemorySpotifyService()
+      ..account = const SpotifyAccount(
+        id: 'spotify-user',
+        displayName: 'Spotify User',
+        isPremium: true,
+      );
+    addTearDown(spotifyService.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: EucaHome(
+          playlistService: _MemoryPlaylistService(),
+          favoriteService: _MemoryFavoriteService(),
+          recentlyPlayedService: _MemoryRecentlyPlayedService(),
+          settingsService: _MemorySettingsService(),
+          spotifyService: spotifyService,
+          dynamicWindowManager: windowManager,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('navigation-Spotify')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dynamic-mode-entry')));
+    await tester.pump(const Duration(milliseconds: 250));
+
+    spotifyService
+      ..playbackTrack = const SpotifyTrack(
+        name: 'Updated Track',
+        artists: ['Updated Artist'],
+        albumName: 'Updated Album',
+        artworkUrl: 'https://example.test/updated-artwork.png',
+        durationMs: 240000,
+        uri: 'spotify:track:updated',
+      )
+      ..playbackIsPlaying = false
+      ..playbackProgressMs = 60000
+      ..deviceVolume = 64;
+
+    final requestsBeforeUpdate = spotifyService.playbackRequests;
+    await tester.pump(const Duration(seconds: 15));
+    await tester.pump();
+
+    expect(spotifyService.playbackRequests, greaterThan(requestsBeforeUpdate));
+    expect(windowManager.dynamicMode, isTrue);
+    expect(find.byKey(const ValueKey('dynamic-mode-pill')), findsOneWidget);
+    expect(find.text('Updated Track'), findsOneWidget);
+    expect(find.text('Updated Artist'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dynamic-audio-indicator')), findsNothing);
+
+    final dynamicPill = find.byKey(const ValueKey('dynamic-mode-pill'));
+    final artwork = tester.widget<Image>(
+      find.descendant(of: dynamicPill, matching: find.byType(Image)),
+    );
+    expect(
+      (artwork.image as NetworkImage).url,
+      'https://example.test/updated-artwork.png',
+    );
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: const Offset(1200, 750));
+    await mouse.moveTo(tester.getCenter(dynamicPill));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    expect(find.byTooltip('Play'), findsOneWidget);
+    expect(find.textContaining('SPOTIFY CONNECT'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('dynamic-volume-button')));
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(
+      tester.widget<Slider>(find.byKey(const ValueKey('dynamic-volume'))).value,
+      closeTo(0.64, 0.01),
+    );
+    expect(
+      tester
+          .widget<Slider>(
+            find.byKey(const ValueKey('universal-spotify-progress')),
+          )
+          .value,
+      closeTo(60, 0.5),
+    );
+
+    await tester.tap(find.byTooltip('Play'));
+    await tester.pump();
+    expect(find.byTooltip('Pause'), findsOneWidget);
+    expect(windowManager.dynamicMode, isTrue);
+  });
+
+  testWidgets(
+    'Dynamic Mode reacts when Universal Player metadata and source change',
+    (tester) async {
+      Widget buildPlayer({
+        required String title,
+        required String artist,
+        required String source,
+        required bool isPlaying,
+        required double volume,
+        required double progress,
+        required Key artworkKey,
+      }) {
+        return MaterialApp(
+          home: Material(
+            child: DynamicModeView(
+              trackTitle: title,
+              artist: artist,
+              source: source,
+              isPlaying: isPlaying,
+              artwork: SizedBox(key: artworkKey),
+              progressControl: Slider(
+                key: const ValueKey('dynamic-test-progress'),
+                min: 0,
+                max: 240,
+                value: progress,
+                onChanged: (_) {},
+              ),
+              volume: volume,
+              onVolumeChanged: (_) {},
+              onPrevious: () {},
+              onPlayPause: () {},
+              onNext: () {},
+              onRestore: () {},
+              onResize: (_, _) async {},
+              onDragStart: () async {},
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(
+        buildPlayer(
+          title: 'Local One',
+          artist: 'Local Artist',
+          source: 'LOCAL MUSIC',
+          isPlaying: false,
+          volume: 0.35,
+          progress: 20,
+          artworkKey: const ValueKey('local-artwork'),
+        ),
+      );
+      expect(find.text('Local One'), findsOneWidget);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: const Offset(700, 500));
+      await mouse.moveTo(
+        tester.getCenter(find.byKey(const ValueKey('dynamic-mode-pill'))),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.textContaining('LOCAL MUSIC'), findsOneWidget);
+      expect(find.byTooltip('Play'), findsOneWidget);
+
+      await tester.pumpWidget(
+        buildPlayer(
+          title: 'Spotify Two',
+          artist: 'Spotify Artist',
+          source: 'SPOTIFY CONNECT',
+          isPlaying: true,
+          volume: 0.78,
+          progress: 90,
+          artworkKey: const ValueKey('spotify-artwork'),
+        ),
+      );
+
+      expect(find.text('Local One'), findsNothing);
+      expect(find.text('Spotify Two'), findsOneWidget);
+      expect(find.textContaining('SPOTIFY CONNECT'), findsOneWidget);
+      expect(find.byKey(const ValueKey('local-artwork')), findsNothing);
+      expect(find.byKey(const ValueKey('spotify-artwork')), findsOneWidget);
+      expect(find.byTooltip('Pause'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('dynamic-volume-button')));
+      await tester.pump(const Duration(milliseconds: 180));
+      expect(
+        tester
+            .widget<Slider>(find.byKey(const ValueKey('dynamic-volume')))
+            .value,
+        closeTo(0.78, 0.01),
+      );
+      expect(
+        tester
+            .widget<Slider>(find.byKey(const ValueKey('dynamic-test-progress')))
+            .value,
+        90,
+      );
+      expect(find.byKey(const ValueKey('dynamic-mode-pill')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Dynamic Mode coalesces resizes and keeps the latest hover size',
+    (tester) async {
+      final sizes = <Size>[];
+      final firstResize = Completer<void>();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Material(
+            child: DynamicModeView(
+              trackTitle: 'Track',
+              artist: 'Artist',
+              source: 'LOCAL MUSIC',
+              isPlaying: false,
+              artwork: const SizedBox(),
+              progressControl: const SizedBox(),
+              volume: 0.5,
+              onVolumeChanged: null,
+              onPrevious: null,
+              onPlayPause: null,
+              onNext: null,
+              onRestore: () {},
+              onResize: (width, height) {
+                sizes.add(Size(width, height));
+                return sizes.length == 1 ? firstResize.future : Future.value();
+              },
+              onDragStart: () async {},
+            ),
+          ),
+        ),
+      );
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      const outside = Offset(700, 500);
+      final pill = find.byKey(const ValueKey('dynamic-mode-pill'));
+      expect(tester.getTopLeft(pill), Offset.zero);
+      await mouse.addPointer(location: outside);
+      await mouse.moveTo(tester.getCenter(pill));
+      await tester.pump();
+      // The window grows once, before the pill expands, and not per frame.
+      expect(sizes, [const Size(330, 86)]);
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(sizes, hasLength(1));
+      expect(tester.getTopLeft(pill), Offset.zero);
+
+      // Collapsing while the first resize is still pending keeps the pill
+      // anchored and sends the compact size only after the pill has shrunk.
+      await mouse.moveTo(outside);
+      await tester.pump();
+      for (var i = 0; i < 16; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(sizes, hasLength(1));
+      firstResize.complete();
+      await tester.pump();
+      expect(sizes.last, const Size(230, 56));
+      expect(tester.getSize(pill), const Size(230, 56));
+
+      await mouse.moveTo(tester.getCenter(pill));
+      await tester.pump();
+      for (var i = 0; i < 18; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(sizes, [
+        const Size(330, 86),
+        const Size(230, 56),
+        const Size(330, 86),
+      ]);
+      expect(tester.getSize(pill), const Size(330, 86));
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets('Dynamic Mode fits the actual compact and expanded windows', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(230, 56);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final windowManager = _MemoryDynamicWindowManager();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: EucaHome(
+          initialDynamicMode: true,
+          dynamicWindowManager: windowManager,
+          playlistService: _MemoryPlaylistService(),
+          favoriteService: _MemoryFavoriteService(),
+          recentlyPlayedService: _MemoryRecentlyPlayedService(),
+          settingsService: _MemorySettingsService(),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(find.text('Nothing playing'), findsOneWidget);
+    expect(
+      tester.getSize(find.byKey(const ValueKey('dynamic-mode-pill'))),
+      const Size(230, 56),
+    );
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    await mouse.moveTo(const Offset(115, 28));
+    await tester.pump();
+    tester.view.physicalSize = const Size(330, 86);
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const ValueKey('dynamic-mode-restore')), findsOneWidget);
+    expect(find.byKey(const ValueKey('dynamic-play-pause')), findsOneWidget);
+    expect(
+      tester.getSize(find.byKey(const ValueKey('dynamic-mode-pill'))),
+      const Size(330, 86),
+    );
+
+    await mouse.removePointer();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    tester.view.physicalSize = const Size(230, 56);
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const ValueKey('dynamic-play-pause')), findsNothing);
   });
 
   testWidgets('opens Music Library from the sidebar', (

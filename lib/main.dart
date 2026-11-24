@@ -9,6 +9,7 @@ import 'design_system.dart';
 import 'models/track.dart';
 import 'models/music_playlist.dart';
 import 'services/audio_playback_service.dart';
+import 'services/dynamic_window_manager.dart';
 import 'services/favorite_service.dart';
 import 'services/local_music_service.dart';
 import 'services/playlist_service.dart';
@@ -16,6 +17,7 @@ import 'services/recently_played_service.dart';
 import 'services/settings_service.dart';
 import 'services/spotify_service.dart';
 import 'widgets/albums_view.dart';
+import 'widgets/dynamic_mode_view.dart';
 import 'widgets/music_library_view.dart';
 import 'widgets/playlist_name_dialog.dart';
 import 'widgets/playlist_view.dart';
@@ -23,8 +25,13 @@ import 'widgets/settings_view.dart';
 import 'widgets/spotify_controller_view.dart';
 import 'widgets/spotify_player_bridge.dart';
 
-void main() {
-  runApp(const EucaPlayerApp());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final windowManager = MethodChannelDynamicWindowManager();
+  final initialDynamicMode = windowManager.isSupported
+      ? await windowManager.getIsDynamic()
+      : false;
+  runApp(EucaPlayerApp(initialDynamicMode: initialDynamicMode));
 }
 
 const Color lime = EucaColors.cyan;
@@ -33,7 +40,9 @@ const Color glass = EucaColors.surfaceStrong;
 enum _PlaybackSource { none, local, spotify }
 
 class EucaPlayerApp extends StatelessWidget {
-  const EucaPlayerApp({super.key});
+  const EucaPlayerApp({this.initialDynamicMode = false, super.key});
+
+  final bool initialDynamicMode;
 
   @override
   Widget build(BuildContext context) {
@@ -41,7 +50,7 @@ class EucaPlayerApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       title: 'EUCA Player',
       theme: eucaTheme(),
-      home: const EucaHome(),
+      home: EucaHome(initialDynamicMode: initialDynamicMode),
     );
   }
 }
@@ -55,6 +64,8 @@ class EucaHome extends StatefulWidget {
     this.settingsService,
     this.localMusicService,
     this.spotifyService,
+    this.dynamicWindowManager,
+    this.initialDynamicMode = false,
   });
 
   final PlaylistService? playlistService;
@@ -63,6 +74,8 @@ class EucaHome extends StatefulWidget {
   final SettingsService? settingsService;
   final LocalMusicService? localMusicService;
   final SpotifyService? spotifyService;
+  final DynamicWindowManager? dynamicWindowManager;
+  final bool initialDynamicMode;
 
   @override
   State<EucaHome> createState() => _EucaHomeState();
@@ -71,6 +84,10 @@ class EucaHome extends StatefulWidget {
 class _EucaHomeState extends State<EucaHome> {
   int selectedMenu = _homeMenu;
   bool _hasOpenedSpotify = false;
+  late bool _isDynamicMode = widget.initialDynamicMode;
+  bool _isDynamicWindowErrorReported = false;
+  bool _isChangingDynamicMode = false;
+  bool _isRestoringNormalMode = false;
   _PlaybackSource _playbackSource = _PlaybackSource.none;
   final SpotifyPlayerBridge _spotifyPlayerBridge = SpotifyPlayerBridge();
   SpotifyUniversalPlayback _spotifyPlayback =
@@ -90,6 +107,8 @@ class _EucaHomeState extends State<EucaHome> {
       widget.recentlyPlayedService ?? RecentlyPlayedService();
   late final SettingsService _settingsService =
       widget.settingsService ?? SettingsService();
+  late final DynamicWindowManager _dynamicWindowManager =
+      widget.dynamicWindowManager ?? MethodChannelDynamicWindowManager();
   SpotifyService? _spotifyService;
   final List<Track> _tracks = [];
   AppSettings _settings = AppSettings.defaults;
@@ -162,6 +181,66 @@ class _EucaHomeState extends State<EucaHome> {
     unawaited(_settingsReady);
   }
 
+  Future<void> _setDynamicMode(bool enabled) async {
+    if (!_dynamicWindowManager.isSupported ||
+        _isChangingDynamicMode ||
+        enabled == _isDynamicMode) {
+      return;
+    }
+    _isChangingDynamicMode = true;
+    _isRestoringNormalMode = !enabled;
+    if (enabled) {
+      _isDynamicWindowErrorReported = false;
+      setState(() => _isDynamicMode = true);
+    }
+    try {
+      await _dynamicWindowManager.setDynamic(enabled);
+      if (mounted) {
+        setState(() => _isDynamicMode = enabled);
+      }
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(() => _isDynamicMode = !enabled);
+      }
+      _showMessage('Could not change display mode: ${error.message}');
+    } finally {
+      _isChangingDynamicMode = false;
+      _isRestoringNormalMode = false;
+    }
+  }
+
+  Future<void> _resizeDynamicWindow(double width, double height) async {
+    if (!_isDynamicMode ||
+        _isRestoringNormalMode ||
+        _isDynamicWindowErrorReported) {
+      return;
+    }
+    try {
+      await _dynamicWindowManager.setSize(width, height);
+    } on PlatformException catch (error) {
+      _reportDynamicWindowError(error);
+    }
+  }
+
+  Future<void> _startDynamicWindowDrag() async {
+    if (!_isDynamicMode ||
+        _isRestoringNormalMode ||
+        _isDynamicWindowErrorReported) {
+      return;
+    }
+    try {
+      await _dynamicWindowManager.startDrag();
+    } on PlatformException catch (error) {
+      _reportDynamicWindowError(error);
+    }
+  }
+
+  void _reportDynamicWindowError(PlatformException error) {
+    if (_isDynamicWindowErrorReported) return;
+    _isDynamicWindowErrorReported = true;
+    _showMessage('Dynamic Mode window error: ${error.message}');
+  }
+
   @override
   void dispose() {
     _spotifyPlayerBridge
@@ -186,10 +265,16 @@ class _EucaHomeState extends State<EucaHome> {
       if (playback.volumePercent != null && playback.volumePercent! > 0) {
         _lastSpotifyVolume = playback.volumePercent!;
       }
-      if (selectedMenu == _spotifyMenu &&
-          playback.isConnected &&
+      final localIsPlaying = _audioPlayer?.isPlaying ?? false;
+      final shouldActivateFromVisiblePage =
+          selectedMenu == _spotifyMenu &&
+          (playback.isPlaying || !localIsPlaying);
+      final shouldActivateFromDynamicMode =
+          _isDynamicMode && playback.isPlaying && !localIsPlaying;
+      if (playback.isConnected &&
           playback.track != null &&
-          (playback.isPlaying || !(_audioPlayer?.isPlaying ?? false))) {
+          (shouldActivateFromVisiblePage ||
+              shouldActivateFromDynamicMode)) {
         _playbackSource = _PlaybackSource.spotify;
       }
       if (_isSpotifySource && !playback.isConnected) {
@@ -1059,75 +1144,169 @@ class _EucaHomeState extends State<EucaHome> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: LayoutBuilder(
-        builder: (context, constraints) {
-          final compactSidebar = constraints.maxWidth < 520;
-          final sidebarWidth = compactSidebar
-              ? (constraints.maxWidth < 360 ? 48.0 : 58.0)
-              : constraints.maxWidth < 760
-              ? 165.0
-              : 205.0;
-          final horizontalPadding = constraints.maxWidth < 400 ? 8.0 : 14.0;
-          final verticalPadding = constraints.maxHeight < 560 ? 8.0 : 14.0;
-          return Stack(
-            children: [
-              _background(),
-              SafeArea(
-                child: Padding(
-                  padding: EdgeInsets.symmetric(
-                    horizontal: horizontalPadding,
-                    vertical: verticalPadding,
-                  ),
-                  child: Column(
-                    children: [
-                      Expanded(
-                        child: Row(
-                          children: [
-                            SizedBox(
-                              width: sidebarWidth,
-                              child: _sidebar(compact: compactSidebar),
-                            ),
-                            SizedBox(width: compactSidebar ? 8 : 12),
-                            Expanded(
-                              child: Stack(
-                                fit: StackFit.expand,
-                                children: [
-                                  if (selectedMenu != _spotifyMenu)
-                                    _mainContent(),
-                                  if (_hasOpenedSpotify)
-                                    TickerMode(
-                                      enabled: selectedMenu == _spotifyMenu,
-                                      child: Offstage(
-                                        offstage: selectedMenu != _spotifyMenu,
-                                        child: SpotifyControllerView(
-                                          service: _spotifyService ??=
-                                              widget.spotifyService ??
-                                              SpotifyService(),
-                                          isActive:
-                                              selectedMenu == _spotifyMenu,
-                                          playerBridge: _spotifyPlayerBridge,
-                                        ),
+      backgroundColor: _isDynamicMode ? Colors.transparent : null,
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          Offstage(
+            offstage: _isDynamicMode,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final normalSize = _isDynamicMode
+                    ? const Size(1280, 720)
+                    : constraints.biggest;
+                return OverflowBox(
+                  alignment: Alignment.topLeft,
+                  minWidth: normalSize.width,
+                  maxWidth: normalSize.width,
+                  minHeight: normalSize.height,
+                  maxHeight: normalSize.height,
+                  child: _normalLayout(),
+                );
+              },
+            ),
+          ),
+          if (_isDynamicMode) Positioned.fill(child: _dynamicPlayer()),
+        ],
+      ),
+    );
+  }
+
+  bool get _isSpotifyBridgeActive =>
+      selectedMenu == _spotifyMenu ||
+      (_isDynamicMode &&
+          (_isSpotifySource || _spotifyPlayback.isConnected));
+
+  Widget _normalLayout() {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compactSidebar = constraints.maxWidth < 520;
+        final sidebarWidth = compactSidebar
+            ? (constraints.maxWidth < 360 ? 48.0 : 58.0)
+            : constraints.maxWidth < 760
+            ? 165.0
+            : 205.0;
+        final horizontalPadding = constraints.maxWidth < 400 ? 8.0 : 14.0;
+        final verticalPadding = constraints.maxHeight < 560 ? 8.0 : 14.0;
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            _background(),
+            SafeArea(
+              child: Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: horizontalPadding,
+                  vertical: verticalPadding,
+                ),
+                child: Column(
+                  children: [
+                    Expanded(
+                      child: Row(
+                        children: [
+                          SizedBox(
+                            width: sidebarWidth,
+                            child: _sidebar(compact: compactSidebar),
+                          ),
+                          SizedBox(width: compactSidebar ? 8 : 12),
+                          Expanded(
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                if (selectedMenu != _spotifyMenu)
+                                  _mainContent(),
+                                if (_hasOpenedSpotify)
+                                  TickerMode(
+                                    enabled: _isSpotifyBridgeActive,
+                                    child: Offstage(
+                                      offstage:
+                                          selectedMenu != _spotifyMenu ||
+                                          _isDynamicMode,
+                                      child: SpotifyControllerView(
+                                        service: _spotifyService ??=
+                                            widget.spotifyService ??
+                                            SpotifyService(),
+                                        isActive: _isSpotifyBridgeActive,
+                                        playerBridge: _spotifyPlayerBridge,
                                       ),
                                     ),
-                                ],
-                              ),
+                                  ),
+                              ],
                             ),
-                            const SizedBox(width: 12),
-                            if (constraints.maxWidth > 1050)
-                              SizedBox(width: 225, child: _rightPanel()),
-                          ],
-                        ),
+                          ),
+                          const SizedBox(width: 12),
+                          if (constraints.maxWidth > 1050)
+                            SizedBox(width: 225, child: _rightPanel()),
+                        ],
                       ),
-                      SizedBox(height: constraints.maxHeight < 560 ? 7 : 12),
-                      _bottomPlayer(),
-                    ],
-                  ),
+                    ),
+                    SizedBox(height: constraints.maxHeight < 560 ? 7 : 12),
+                    _bottomPlayer(),
+                  ],
                 ),
               ),
-            ],
-          );
-        },
-      ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _dynamicPlayer() {
+    if (!_isSpotifySource) {
+      return StreamBuilder<bool>(
+        stream: _audioPlayer?.playingStream,
+        initialData: _audioPlayer?.isPlaying ?? false,
+        builder: (context, snapshot) =>
+            _buildDynamicPlayer(snapshot.data ?? false),
+      );
+    }
+    return _buildDynamicPlayer(_spotifyPlayback.isPlaying);
+  }
+
+  Widget _buildDynamicPlayer(bool isPlaying) {
+    final canControl = _isSpotifySource
+        ? _spotifyPlayback.canControl
+        : _hasUniversalTrack;
+    return DynamicModeView(
+      key: const ValueKey('dynamic-mode-view'),
+      trackTitle: _universalTrackTitle,
+      artist: _universalTrackArtist,
+      source: _sourceLabel,
+      isPlaying: isPlaying,
+      artwork: _currentArtwork(),
+      progressControl: _progressSlider(),
+      volume: _universalVolume,
+      onVolumeChanged: _canChangeUniversalVolume ? _setUniversalVolume : null,
+      onPrevious: canControl
+          ? () {
+              if (_isSpotifySource) {
+                unawaited(_spotifyPlayerBridge.onPrevious?.call());
+              } else {
+                unawaited(_runPlaybackAction(_player.seekToPrevious));
+              }
+            }
+          : null,
+      onPlayPause: canControl
+          ? () {
+              if (_isSpotifySource) {
+                unawaited(_spotifyPlayerBridge.onTogglePlayback?.call());
+              } else {
+                unawaited(_togglePlayback());
+              }
+            }
+          : null,
+      onNext: canControl
+          ? () {
+              if (_isSpotifySource) {
+                unawaited(_spotifyPlayerBridge.onNext?.call());
+              } else if (_audioPlayer?.hasNext ?? false) {
+                unawaited(_runPlaybackAction(_player.seekToNext));
+              }
+            }
+          : null,
+      onRestore: () => unawaited(_setDynamicMode(false)),
+      onResize: _resizeDynamicWindow,
+      onDragStart: _startDynamicWindowDrag,
     );
   }
 
@@ -1275,21 +1454,57 @@ class _EucaHomeState extends State<EucaHome> {
             const Divider(color: Colors.white12),
             const SizedBox(height: 8),
             if (compact)
-              const Center(
-                child: Tooltip(
-                  message: 'EUCA Player',
-                  child: Icon(Icons.circle, color: lime, size: 8),
-                ),
+              Column(
+                children: [
+                  const Tooltip(
+                    message: 'EUCA Player',
+                    child: Icon(Icons.circle, color: lime, size: 8),
+                  ),
+                  if (_dynamicWindowManager.isSupported)
+                    IconButton(
+                      key: const ValueKey('dynamic-mode-entry'),
+                      tooltip: 'Dynamic Mode',
+                      onPressed: () => unawaited(_setDynamicMode(true)),
+                      constraints: const BoxConstraints.tightFor(
+                        width: 34,
+                        height: 34,
+                      ),
+                      padding: EdgeInsets.zero,
+                      icon: const Icon(
+                        Icons.picture_in_picture_alt_rounded,
+                        size: 17,
+                      ),
+                    ),
+                ],
               )
             else
-              const Row(
+              Row(
                 children: [
-                  Icon(Icons.circle, color: lime, size: 8),
-                  SizedBox(width: 8),
-                  Text(
-                    'EUCA Player',
-                    style: TextStyle(color: Colors.white54, fontSize: 10),
+                  const Icon(Icons.circle, color: lime, size: 8),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      'EUCA Player',
+                      style: TextStyle(color: Colors.white54, fontSize: 10),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
+                  if (_dynamicWindowManager.isSupported)
+                    IconButton(
+                      key: const ValueKey('dynamic-mode-entry'),
+                      tooltip: 'Dynamic Mode',
+                      onPressed: () => unawaited(_setDynamicMode(true)),
+                      constraints: const BoxConstraints.tightFor(
+                        width: 36,
+                        height: 36,
+                      ),
+                      padding: EdgeInsets.zero,
+                      icon: const Icon(
+                        Icons.picture_in_picture_alt_rounded,
+                        size: 17,
+                      ),
+                    ),
                 ],
               ),
           ],

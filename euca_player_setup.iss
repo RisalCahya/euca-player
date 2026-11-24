@@ -18,6 +18,7 @@ OutputBaseFilename=EUCA-Player-Setup-1.0.0
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=windows\runner\resources\app_icon.ico
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

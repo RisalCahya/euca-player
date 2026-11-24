@@ -602,12 +602,15 @@ class _SpotifyControllerViewState extends State<SpotifyControllerView>
       _connectionError ?? _controlError ?? _devicesError ?? _playbackError;
 
   SpotifyDevice? get _targetDevice {
+    final playbackDevice = _playback?.device;
+    if (playbackDevice?.id == _selectedDeviceId) {
+      return playbackDevice;
+    }
     for (final device in _devices) {
       if (device.id == _selectedDeviceId) {
         return device;
       }
     }
-    final playbackDevice = _playback?.device;
     if (playbackDevice?.id != null) {
       return playbackDevice;
     }

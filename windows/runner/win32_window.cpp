@@ -3,6 +3,9 @@
 #include <dwmapi.h>
 #include <flutter_windows.h>
 
+#include <algorithm>
+#include <cmath>
+
 #include "resource.h"
 
 namespace {
@@ -25,6 +28,30 @@ constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
 constexpr const wchar_t kGetPreferredBrightnessRegKey[] =
   L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 constexpr const wchar_t kGetPreferredBrightnessRegValue[] = L"AppsUseLightTheme";
+constexpr const wchar_t kWindowStateRegistryKey[] =
+    L"Software\\EUCA Player\\Window";
+
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+
+#ifndef DWMWCP_ROUND
+#define DWMWCP_ROUND 2
+#endif
+
+#ifndef DWMWA_SYSTEMBACKDROP_TYPE
+#define DWMWA_SYSTEMBACKDROP_TYPE 38
+#endif
+
+#ifndef DWMSBT_TRANSIENTWINDOW
+#define DWMSBT_TRANSIENTWINDOW 3
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+
+constexpr int kDynamicWidth = 230;
+constexpr int kDynamicHeight = 56;
 
 // The number of Win32Window objects that currently exist.
 static int g_active_window_count = 0;
@@ -35,6 +62,33 @@ using EnableNonClientDpiScaling = BOOL __stdcall(HWND hwnd);
 // scale factor
 int Scale(int source, double scale_factor) {
   return static_cast<int>(source * scale_factor);
+}
+
+bool ReadWindowValue(const wchar_t* name, DWORD* value) {
+  HKEY key = nullptr;
+  if (RegOpenKeyEx(HKEY_CURRENT_USER, kWindowStateRegistryKey, 0,
+                   KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+    return false;
+  }
+  DWORD size = sizeof(*value);
+  const LSTATUS status =
+      RegQueryValueEx(key, name, nullptr, nullptr,
+                      reinterpret_cast<BYTE*>(value), &size);
+  RegCloseKey(key);
+  return status == ERROR_SUCCESS && size == sizeof(*value);
+}
+
+bool WriteWindowValue(const wchar_t* name, DWORD value) {
+  HKEY key = nullptr;
+  if (RegCreateKeyEx(HKEY_CURRENT_USER, kWindowStateRegistryKey, 0, nullptr, 0,
+                     KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+    return false;
+  }
+  const LSTATUS status =
+      RegSetValueEx(key, name, 0, REG_DWORD,
+                    reinterpret_cast<const BYTE*>(&value), sizeof(value));
+  RegCloseKey(key);
+  return status == ERROR_SUCCESS;
 }
 
 // Dynamically loads the |EnableNonClientDpiScaling| from the User32 module.
@@ -145,6 +199,7 @@ bool Win32Window::Create(const std::wstring& title,
   }
 
   UpdateTheme(window);
+  RestoreWindowState();
 
   return OnCreate();
 }
@@ -188,12 +243,19 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
 
     case WM_DPICHANGED: {
-      auto newRectSize = reinterpret_cast<RECT*>(lparam);
-      LONG newWidth = newRectSize->right - newRectSize->left;
-      LONG newHeight = newRectSize->bottom - newRectSize->top;
-
-      SetWindowPos(hwnd, nullptr, newRectSize->left, newRectSize->top, newWidth,
-                   newHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+      RECT new_bounds = *reinterpret_cast<RECT*>(lparam);
+      if (dynamic_mode_) {
+        new_bounds = ClampToMonitor(new_bounds);
+      }
+      const UINT flags = dynamic_mode_
+                             ? SWP_NOACTIVATE
+                             : SWP_NOZORDER | SWP_NOACTIVATE;
+      SetWindowPos(hwnd, dynamic_mode_ ? HWND_TOPMOST : nullptr, new_bounds.left,
+                   new_bounds.top, new_bounds.right - new_bounds.left,
+                   new_bounds.bottom - new_bounds.top, flags);
+      if (dynamic_mode_) {
+        ApplyDynamicWindowComposition();
+      }
 
       return 0;
     }
@@ -206,6 +268,38 @@ Win32Window::MessageHandler(HWND hwnd,
       }
       return 0;
     }
+
+    case WM_ENTERSIZEMOVE:
+      in_move_loop_ = true;
+      return 0;
+
+    case WM_EXITSIZEMOVE:
+      in_move_loop_ = false;
+      // A resize requested during the move loop is applied now. Resizing
+      // mid-loop makes Windows re-apply its original size on the next move.
+      if (has_pending_size_) {
+        has_pending_size_ = false;
+        SetWindowSize(pending_width_, pending_height_);
+      }
+      if (!SaveWindowState()) {
+        OutputDebugStringW(L"EUCA: Failed to save window position.\n");
+      }
+      return 0;
+
+    case WM_MOVING:
+      if (dynamic_mode_) {
+        RECT* bounds = reinterpret_cast<RECT*>(lparam);
+        const LONG width = bounds->right - bounds->left;
+        const LONG height = bounds->bottom - bounds->top;
+        RECT expanded = {bounds->left, bounds->top,
+                         bounds->left + std::max(width, static_cast<LONG>(ScaleForWindow(330))),
+                         bounds->top + std::max(height, static_cast<LONG>(ScaleForWindow(86)))};
+        expanded = ClampToMonitor(expanded);
+        *bounds = {expanded.left, expanded.top, expanded.left + width,
+                   expanded.top + height};
+        return TRUE;
+      }
+      break;
 
     case WM_ACTIVATE:
       if (child_content_ != nullptr) {
@@ -253,6 +347,295 @@ RECT Win32Window::GetClientArea() {
   RECT frame;
   GetClientRect(window_handle_, &frame);
   return frame;
+}
+
+bool Win32Window::IsDynamicMode() const {
+  return dynamic_mode_;
+}
+
+bool Win32Window::SetDynamicMode(bool enabled) {
+  if (!window_handle_) {
+    return false;
+  }
+  if (enabled == dynamic_mode_) {
+    return true;
+  }
+
+  RECT bounds{};
+  GetWindowRect(window_handle_, &bounds);
+  if (enabled) {
+    normal_bounds_ = bounds;
+    has_normal_bounds_ = true;
+    normal_style_ = static_cast<DWORD>(GetWindowLongPtr(window_handle_, GWL_STYLE));
+    normal_extended_style_ =
+        static_cast<DWORD>(GetWindowLongPtr(window_handle_, GWL_EXSTYLE));
+    dynamic_mode_ = true;
+    ApplyDynamicWindowStyle(true);
+    bounds = DynamicWindowBounds();
+    if (!SetWindowPos(window_handle_, HWND_TOPMOST, bounds.left, bounds.top,
+                      bounds.right - bounds.left, bounds.bottom - bounds.top,
+                      SWP_FRAMECHANGED | SWP_NOACTIVATE)) {
+      dynamic_mode_ = false;
+      ApplyDynamicWindowStyle(false);
+      return false;
+    }
+    ApplyDynamicWindowComposition();
+  } else {
+    dynamic_mode_ = false;
+    ApplyDynamicWindowStyle(false);
+    if (has_normal_bounds_) {
+      bounds = ClampToMonitor(normal_bounds_);
+    }
+    if (!SetWindowPos(window_handle_, HWND_NOTOPMOST, bounds.left, bounds.top,
+                      bounds.right - bounds.left, bounds.bottom - bounds.top,
+                      SWP_FRAMECHANGED | SWP_NOACTIVATE)) {
+      dynamic_mode_ = true;
+      ApplyDynamicWindowStyle(true);
+      return false;
+    }
+    SetWindowRgn(window_handle_, nullptr, TRUE);
+  }
+  return SaveWindowState();
+}
+
+bool Win32Window::SetWindowSize(double logical_width, double logical_height) {
+  if (!window_handle_ || !dynamic_mode_ ||
+      !std::isfinite(logical_width) || !std::isfinite(logical_height) ||
+      logical_width <= 0 || logical_height <= 0) {
+    return false;
+  }
+  if (in_move_loop_) {
+    pending_width_ = logical_width;
+    pending_height_ = logical_height;
+    has_pending_size_ = true;
+    return true;
+  }
+  RECT bounds{};
+  GetWindowRect(window_handle_, &bounds);
+  MONITORINFO info{};
+  info.cbSize = sizeof(info);
+  if (!GetMonitorInfo(MonitorFromWindow(window_handle_, MONITOR_DEFAULTTONEAREST),
+                      &info)) {
+    return false;
+  }
+  bounds.right = std::min(bounds.left + ScaleForWindow(logical_width),
+                          info.rcWork.right);
+  bounds.bottom = std::min(bounds.top + ScaleForWindow(logical_height),
+                           info.rcWork.bottom);
+  if (!SetWindowPos(window_handle_, HWND_TOPMOST, bounds.left, bounds.top,
+                    bounds.right - bounds.left, bounds.bottom - bounds.top,
+                    SWP_NOACTIVATE)) {
+    return false;
+  }
+  ApplyDynamicWindowComposition();
+  return true;
+}
+
+bool Win32Window::StartWindowDrag() {
+  if (!window_handle_ || !dynamic_mode_) {
+    return false;
+  }
+  // The request is posted asynchronously; without the button held, the move
+  // loop would start on a finished click and follow the cursor on its own.
+  const int primary_button =
+      GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+  if ((GetAsyncKeyState(primary_button) & 0x8000) == 0) {
+    return true;
+  }
+  POINT cursor{};
+  if (!GetCursorPos(&cursor)) return false;
+  ReleaseCapture();
+  return PostMessage(window_handle_, WM_NCLBUTTONDOWN, HTCAPTION,
+                     MAKELPARAM(cursor.x, cursor.y)) != FALSE;
+}
+
+bool Win32Window::SaveWindowState() {
+  if (!window_handle_) {
+    return false;
+  }
+  RECT current{};
+  GetWindowRect(window_handle_, &current);
+  bool saved = WriteWindowValue(L"dynamic", dynamic_mode_ ? 1 : 0);
+  const RECT normal = dynamic_mode_ && has_normal_bounds_
+                          ? normal_bounds_
+                          : current;
+  saved = WriteWindowValue(L"normalX", static_cast<DWORD>(normal.left)) &&
+          WriteWindowValue(L"normalY", static_cast<DWORD>(normal.top)) &&
+          WriteWindowValue(L"normalWidth",
+                           static_cast<DWORD>(normal.right - normal.left)) &&
+          WriteWindowValue(L"normalHeight",
+                           static_cast<DWORD>(normal.bottom - normal.top)) &&
+          saved;
+  if (dynamic_mode_) {
+    saved = WriteWindowValue(L"dynamicX", static_cast<DWORD>(current.left)) &&
+            WriteWindowValue(L"dynamicY", static_cast<DWORD>(current.top)) &&
+            saved;
+  }
+  return saved;
+}
+
+void Win32Window::RestoreWindowState() {
+  normal_style_ = static_cast<DWORD>(GetWindowLongPtr(window_handle_, GWL_STYLE));
+  normal_extended_style_ =
+      static_cast<DWORD>(GetWindowLongPtr(window_handle_, GWL_EXSTYLE));
+
+  DWORD x = 0;
+  DWORD y = 0;
+  DWORD width = 0;
+  DWORD height = 0;
+  if (ReadWindowValue(L"normalX", &x) && ReadWindowValue(L"normalY", &y) &&
+      ReadWindowValue(L"normalWidth", &width) &&
+      ReadWindowValue(L"normalHeight", &height) && width > 0 && height > 0) {
+    normal_bounds_ = {static_cast<LONG>(x), static_cast<LONG>(y),
+                      static_cast<LONG>(x + width),
+                      static_cast<LONG>(y + height)};
+    normal_bounds_ = ClampToMonitor(normal_bounds_);
+    has_normal_bounds_ = true;
+  }
+
+  DWORD dynamic = 0;
+  if (ReadWindowValue(L"dynamic", &dynamic) && dynamic != 0) {
+    dynamic_mode_ = true;
+    ApplyDynamicWindowStyle(true);
+    RECT bounds = DynamicWindowBounds();
+    SetWindowPos(window_handle_, HWND_TOPMOST, bounds.left, bounds.top,
+                 bounds.right - bounds.left, bounds.bottom - bounds.top,
+                 SWP_FRAMECHANGED | SWP_NOACTIVATE);
+    ApplyDynamicWindowComposition();
+  } else if (has_normal_bounds_) {
+    SetWindowPos(window_handle_, nullptr, normal_bounds_.left, normal_bounds_.top,
+                 normal_bounds_.right - normal_bounds_.left,
+                 normal_bounds_.bottom - normal_bounds_.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+}
+
+void Win32Window::ApplyDynamicWindowStyle(bool enabled) {
+  if (!window_handle_) {
+    return;
+  }
+  if (enabled) {
+    const LONG_PTR style = GetWindowLongPtr(window_handle_, GWL_STYLE);
+    const LONG_PTR frameless =
+        (style & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX |
+                   WS_MAXIMIZEBOX | WS_BORDER | WS_DLGFRAME)) |
+        WS_POPUP;
+    SetWindowLongPtr(window_handle_, GWL_STYLE, frameless);
+    SetWindowLongPtr(window_handle_, GWL_EXSTYLE,
+                     normal_extended_style_ &
+                         ~(WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE | WS_EX_STATICEDGE));
+  } else {
+    SetWindowLongPtr(window_handle_, GWL_STYLE, normal_style_);
+    SetWindowLongPtr(window_handle_, GWL_EXSTYLE, normal_extended_style_);
+  }
+  const DWORD backdrop = 1;
+  DwmSetWindowAttribute(window_handle_, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop,
+                        sizeof(backdrop));
+  const DWORD border = enabled ? 0xFFFFFFFE : 0xFFFFFFFF;
+  DwmSetWindowAttribute(window_handle_, DWMWA_BORDER_COLOR, &border,
+                        sizeof(border));
+  const DWORD rendering = enabled ? DWMNCRP_DISABLED : DWMNCRP_USEWINDOWSTYLE;
+  DwmSetWindowAttribute(window_handle_, DWMWA_NCRENDERING_POLICY, &rendering,
+                        sizeof(rendering));
+  const MARGINS frame_margins = enabled ? MARGINS{-1, -1, -1, -1}
+                                        : MARGINS{0, 0, 0, 0};
+  DwmExtendFrameIntoClientArea(window_handle_, &frame_margins);
+}
+
+void Win32Window::ApplyDynamicWindowComposition() {
+  if (!window_handle_ || !dynamic_mode_) {
+    return;
+  }
+  // The pill shape is drawn (with antialiasing) by Flutter on a per-pixel
+  // alpha surface. A window region would clip it to a binary, aliased edge, so
+  // none is applied and the whole client area is composed as glass instead.
+  // Setting HKCU\Software\EUCA Player\Window\dynamicRegionFallback to 1 restores
+  // a rounded region for systems whose compositor cannot blend the alpha.
+  static const bool use_region_fallback = [] {
+    DWORD value = 0;
+    return ReadWindowValue(L"dynamicRegionFallback", &value) && value != 0;
+  }();
+  if (use_region_fallback) {
+    RECT bounds{};
+    GetWindowRect(window_handle_, &bounds);
+    const int diameter = ScaleForWindow(56);
+    HRGN region = CreateRoundRectRgn(0, 0, bounds.right - bounds.left + 1,
+                                     bounds.bottom - bounds.top + 1, diameter,
+                                     diameter);
+    if (SetWindowRgn(window_handle_, region, TRUE) == 0) {
+      DeleteObject(region);
+    }
+    const MARGINS no_glass{0, 0, 0, 0};
+    DwmExtendFrameIntoClientArea(window_handle_, &no_glass);
+  } else {
+    SetWindowRgn(window_handle_, nullptr, TRUE);
+    const MARGINS glass{-1, -1, -1, -1};
+    DwmExtendFrameIntoClientArea(window_handle_, &glass);
+  }
+  const DWORD preference = 1;
+  DwmSetWindowAttribute(window_handle_, DWMWA_WINDOW_CORNER_PREFERENCE,
+                        &preference, sizeof(preference));
+}
+
+RECT Win32Window::DynamicWindowBounds() const {
+  DWORD saved_x = 0;
+  DWORD saved_y = 0;
+  const int width = ScaleForWindow(kDynamicWidth);
+  const int height = ScaleForWindow(kDynamicHeight);
+  RECT bounds{};
+  if (ReadWindowValue(L"dynamicX", &saved_x) &&
+      ReadWindowValue(L"dynamicY", &saved_y)) {
+    bounds.left = static_cast<LONG>(saved_x);
+    bounds.top = static_cast<LONG>(saved_y);
+  } else {
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfo(MonitorFromWindow(window_handle_, MONITOR_DEFAULTTONEAREST),
+                        &info)) {
+      GetWindowRect(window_handle_, &bounds);
+    } else {
+      bounds.left = info.rcWork.left +
+                    (info.rcWork.right - info.rcWork.left - width) / 2;
+      bounds.top = info.rcWork.top + ScaleForWindow(12);
+    }
+  }
+  bounds.right = bounds.left + width;
+  bounds.bottom = bounds.top + height;
+  RECT expanded = {bounds.left, bounds.top,
+                   bounds.left + ScaleForWindow(330),
+                   bounds.top + ScaleForWindow(86)};
+  expanded = ClampToMonitor(expanded);
+  bounds.left = expanded.left;
+  bounds.top = expanded.top;
+  bounds.right = bounds.left + width;
+  bounds.bottom = bounds.top + height;
+  return ClampToMonitor(bounds);
+}
+
+RECT Win32Window::ClampToMonitor(RECT bounds) const {
+  HMONITOR monitor = MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO info{};
+  info.cbSize = sizeof(info);
+  if (!GetMonitorInfo(monitor, &info)) {
+    return bounds;
+  }
+  const RECT work = info.rcWork;
+  const LONG width = std::min(bounds.right - bounds.left,
+                              work.right - work.left);
+  const LONG height = std::min(bounds.bottom - bounds.top,
+                               work.bottom - work.top);
+  bounds.left = std::max(work.left, std::min(bounds.left, work.right - width));
+  bounds.top = std::max(work.top, std::min(bounds.top, work.bottom - height));
+  bounds.right = bounds.left + width;
+  bounds.bottom = bounds.top + height;
+  return bounds;
+}
+
+int Win32Window::ScaleForWindow(double logical_value) const {
+  const HMONITOR monitor =
+      MonitorFromWindow(window_handle_, MONITOR_DEFAULTTONEAREST);
+  const UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+  return static_cast<int>(logical_value * (dpi / 96.0));
 }
 
 HWND Win32Window::GetHandle() {
